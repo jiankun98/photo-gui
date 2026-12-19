@@ -103,9 +103,40 @@ const overlaysTransparent = await page.evaluate(() => {
 });
 check('叠加层不再画假底色', overlaysTransparent === 'rgba(0, 0, 0, 0)', String(overlaysTransparent));
 
+// 回归：可移动项框必须能被打中，即使它被后绘制的节点盖住。
+// （曾因给 .bd-node 加 z-index 形成层叠上下文，导致 item 框被 Canvas 节点遮住、拖不动。）
+const hit = await page.evaluate(() => {
+  const box = document.querySelector('.svg-item-box');
+  if (!box) return null;
+  const r = box.getBoundingClientRect();
+  const el = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+  return el ? el.className : null;
+});
+check('可移动项框可被命中', typeof hit === 'string' && hit.includes('svg-item-box'), String(hit));
+
+const boxBefore = await page.locator('.svg-item-box').first().boundingBox();
+await page.mouse.move(boxBefore.x + boxBefore.width / 2, boxBefore.y + boxBefore.height / 2);
+await page.mouse.down();
+await page.mouse.move(boxBefore.x + boxBefore.width / 2 + 60, boxBefore.y + boxBefore.height / 2 + 30, { steps: 6 });
+await page.waitForTimeout(150);
+const midDrag = await page.evaluate(() => {
+  const el = document.querySelector('.svg-item-box');
+  return { cls: el?.className ?? '', transform: el ? getComputedStyle(el).transform : null };
+});
+check('拖拽中有实时预览', midDrag.cls.includes('dragging') && midDrag.transform !== 'none', midDrag.transform ?? '');
+await page.mouse.up();
+await page.waitForTimeout(500);
+const boxAfter = await page.locator('.svg-item-box').first().boundingBox();
+check(
+  '拖拽后位置已提交',
+  Math.abs(boxAfter.x - boxBefore.x) > 10 || Math.abs(boxAfter.y - boxBefore.y) > 10,
+  `Δ=(${(boxAfter.x - boxBefore.x).toFixed(1)}, ${(boxAfter.y - boxBefore.y).toFixed(1)})`
+);
+await page.screenshot({ path: path.join(outDir, '02-after-drag.png') });
+
 await page.locator('.tree-row:has(.type-svg-item)').first().click();
 await page.waitForTimeout(400);
-await page.screenshot({ path: path.join(outDir, '02-item-selected.png') });
+await page.screenshot({ path: path.join(outDir, '03-item-selected.png') });
 
 console.log(`\n非本机网络请求：${externalRequests.length}`);
 console.log(`控制台错误：${consoleErrors.length}`);

@@ -387,7 +387,9 @@ body {
   overflow: hidden;
   outline: 1px dashed rgba(29, 26, 22, 0.28);
   cursor: pointer;
-  z-index: 1;
+  /* No z-index here on purpose: it would make every node its own stacking context,
+     trapping the movable-item overlays (z-index 2) underneath later sibling nodes.
+     `.stage-compiled` is painted first by DOM order, so overlays still sit above it. */
 }
 
 /* Overlays are transparent: the real picture is painted underneath. */
