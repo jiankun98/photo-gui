@@ -1,9 +1,17 @@
 /**
  * Scene → deterministic HTML compiler.
  * The compiler is the only producer of HTML: agents never supply markup.
+ *
+ * Cascade order inside the stage Shadow Root (ADR 0009):
+ *   tokens (--*) → compiler base rules → node generated rules (frame + common + style)
+ *   → scene styles (array order) → clip guarantee
+ *
+ * Node styles are emitted as `[data-cg-id="..."]` rules, never as inline `style`
+ * attributes, so scene CSS can override them.
  */
 
 import { cgError } from '../schema/errors.js';
+import { styleMapToDeclarations, toCssPropertyName, type StyleMap } from '../schema/style.js';
 import {
   isGroupNode,
   type CanvasNode,
@@ -37,6 +45,8 @@ export interface CompiledDocument {
   canvasNodeIds: string[];
 }
 
+export const COMPILER_VERSION = '0.1.0';
+
 const STAGE = 'compile';
 
 function escapeText(value: string): string {
@@ -55,12 +65,39 @@ function escapeScriptBlock(code: string): string {
   return code.replace(/<\/script/gi, '<\\/script');
 }
 
-function numberToCss(value: number): string {
-  return Number.isInteger(value) ? `${value}px` : `${value}px`;
+function px(value: number): string {
+  return `${value}px`;
 }
 
-function fontFamilyOf(assetId: string): string {
-  return `CG Font ${assetId}`;
+/** CSS attribute selector value escaping for node ids. */
+function selectorId(id: string): string {
+  return id.replace(/["\\]/g, (char) => `\\${char}`);
+}
+
+export function fontAliasOf(fontAssetId: string): string {
+  return `CG Font ${fontAssetId}`;
+}
+
+/** Ensure the bound font alias leads the font stack so no system font is silently used. */
+export function ensureFontAlias(fontFamily: string | undefined, fontAssetId: string): string {
+  const alias = fontAliasOf(fontAssetId);
+  if (!fontFamily || fontFamily.trim() === '') return `"${alias}"`;
+  if (fontFamily.includes(alias)) return fontFamily;
+  return `"${alias}", ${fontFamily}`;
+}
+
+const URL_PATTERN = /url\(\s*(['"]?)([^)'"]*)\1\s*\)/gi;
+
+/**
+ * Rewrite package-relative `url()` targets. `#fragment` and inline `data:` URLs are
+ * already self-contained and must be left untouched.
+ */
+function rewriteCssUrls(css: string, resolve: (target: string) => string): string {
+  return css.replace(URL_PATTERN, (match, _quote: string, target: string) => {
+    const trimmed = target.trim();
+    if (trimmed.startsWith('#') || /^data:/i.test(trimmed)) return match;
+    return `url("${resolve(trimmed)}")`;
+  });
 }
 
 export function compileScene(
@@ -71,6 +108,8 @@ export function compileScene(
   const assetMode = options.assetMode ?? 'inline';
   const prefix = options.assetUrlPrefix ?? '';
   const canvasNodeIds: string[] = [];
+  const generatedRules: string[] = [];
+  const clipRules: string[] = [];
 
   const requireSource = (path: string, kind: string): string => {
     const source = assets.getSource(path);
@@ -89,69 +128,73 @@ export function compileScene(
     return `data:${asset.mime};base64,${asset.base64}`;
   };
 
-  const requireAsset = (path: string): string => {
-    const asset = assets.getAsset(path);
-    if (!asset) {
-      throw cgError('COMPILE_ASSET_NOT_FOUND', STAGE, `Asset "${path}" is missing`, { path });
-    }
-    return asset.mime;
-  };
+  /** Rewrite a package-relative `url()` target found in CSS text or a node style value. */
+  const resolveCssUrl = (target: string): string => assetSrc(target.trim());
 
-  const wrapperStyle = (node: SceneNode): string => {
-    const parts = [
-      `left:${numberToCss(node.frame.x)}`,
-      `top:${numberToCss(node.frame.y)}`,
-      `width:${numberToCss(node.frame.width)}`,
-      `height:${numberToCss(node.frame.height)}`
+  const rewriteStyleUrls = (value: string): string => rewriteCssUrls(value, resolveCssUrl);
+
+  const nodeDeclarations = (node: SceneNode): string[] => {
+    const declarations = [
+      `left:${px(node.frame.x)}`,
+      `top:${px(node.frame.y)}`,
+      `width:${px(node.frame.width)}`,
+      `height:${px(node.frame.height)}`
     ];
-    if (node.opacity !== undefined && node.opacity !== 1) parts.push(`opacity:${node.opacity}`);
-    if (node.rotation) parts.push(`transform:rotate(${node.rotation}deg)`);
-    if (node.transformOrigin) parts.push(`transform-origin:${node.transformOrigin}`);
-    if (node.blendMode && node.blendMode !== 'normal') parts.push(`mix-blend-mode:${node.blendMode}`);
-    if (node.visible === false) parts.push('display:none');
-    if (node.clip) parts.push('overflow:hidden', `border-radius:${numberToCss(node.clip.radius)}`);
-    return parts.join(';');
+    if (node.opacity !== undefined && node.opacity !== 1) declarations.push(`opacity:${node.opacity}`);
+    if (node.rotation) declarations.push(`transform:rotate(${node.rotation}deg)`);
+    if (node.transformOrigin) declarations.push(`transform-origin:${node.transformOrigin}`);
+    if (node.blendMode && node.blendMode !== 'normal') declarations.push(`mix-blend-mode:${node.blendMode}`);
+    return declarations;
   };
 
-  const wrapperAttributes = (node: SceneNode, extraStyle = ''): string => {
-    const classes = (node.classes ?? []).join(' ');
-    const style = extraStyle ? `${wrapperStyle(node)};${extraStyle}` : wrapperStyle(node);
+  const styleDeclarations = (style: StyleMap | undefined, extra: string[] = []): string[] => {
+    const declarations = styleMapToDeclarations(style).map(rewriteStyleUrls);
+    return [...declarations, ...extra];
+  };
+
+  const pushRule = (selector: string, declarations: string[]): void => {
+    if (declarations.length === 0) return;
+    generatedRules.push(`${selector}{${declarations.join(';')}}`);
+  };
+
+  const wrapperAttributes = (node: SceneNode): string => {
     const attributes = [
       `id="cg-node-${escapeAttribute(node.id)}"`,
       `data-cg-id="${escapeAttribute(node.id)}"`,
-      `data-cg-type="${node.type}"`,
-      `style="${escapeAttribute(style)}"`
+      `data-cg-type="${node.type}"`
     ];
-    if (classes) attributes.push(`class="${escapeAttribute(classes)}"`);
+    if (node.clip) attributes.push('data-cg-clip="rect"');
+    const classes = node.classes ?? [];
+    if (classes.length > 0) attributes.push(`class="${escapeAttribute(classes.join(' '))}"`);
     if (node.name) attributes.push(`data-cg-name="${escapeAttribute(node.name)}"`);
     return attributes.join(' ');
   };
 
-  const emitText = (node: TextNode): string => {
-    const style = node.style;
-    const align = style.textAlign ?? 'left';
-    const vertical = style.verticalAlign ?? 'top';
-    const alignItems = vertical === 'middle' ? 'center' : vertical === 'bottom' ? 'flex-end' : 'flex-start';
-    const inner = [
-      `font-family:'${fontFamilyOf(node.fontAsset)}'`,
-      `font-size:${numberToCss(style.fontSize)}`,
-      `color:${style.color}`,
-      `text-align:${align}`,
-      `white-space:${style.whiteSpace ?? 'normal'}`,
-      'flex:1 1 auto',
-      'display:block'
-    ];
-    if (style.fontWeight !== undefined) inner.push(`font-weight:${style.fontWeight}`);
-    if (style.fontStyle) inner.push(`font-style:${style.fontStyle}`);
-    if (style.lineHeight !== undefined) inner.push(`line-height:${style.lineHeight}`);
-    if (style.letterSpacing !== undefined) inner.push(`letter-spacing:${numberToCss(style.letterSpacing)}`);
-    if (style.writingMode && style.writingMode !== 'horizontal-tb') inner.push(`writing-mode:${style.writingMode}`);
-    if (style.fontFamily) inner.push(`font-family:'${style.fontFamily}'`);
+  const emitWrapperRule = (node: SceneNode, extra: string[] = [], style?: StyleMap): void => {
+    pushRule(`[data-cg-id="${selectorId(node.id)}"]`, [
+      ...nodeDeclarations(node),
+      ...styleDeclarations(style ?? node.style, extra)
+    ]);
+    if (node.clip) {
+      clipRules.push(
+        `[data-cg-id="${selectorId(node.id)}"][data-cg-clip]{overflow:hidden;border-radius:${px(node.clip.radius)}}`
+      );
+    }
+  };
 
+  const emitText = (node: TextNode): string => {
+    const style: StyleMap = { ...(node.style ?? {}) };
+    style.fontFamily = ensureFontAlias(
+      typeof style.fontFamily === 'string' ? style.fontFamily : undefined,
+      node.fontAsset
+    );
+    const vertical = typeof style.verticalAlign === 'string' ? style.verticalAlign : 'top';
+    const alignItems = vertical === 'center' ? 'center' : vertical === 'bottom' ? 'flex-end' : 'flex-start';
+    emitWrapperRule(node, [`display:flex`, `align-items:${alignItems}`], style);
     return (
-      `<div ${wrapperAttributes(node, `display:flex;align-items:${alignItems}`)}>` +
-      `<span data-cg-text data-cg-font-asset="${escapeAttribute(node.fontAsset)}" ` +
-      `style="${escapeAttribute(inner.join(';'))}">${escapeText(node.text)}</span>` +
+      `<div ${wrapperAttributes(node)}>` +
+      `<span data-cg-text data-cg-font-asset="${escapeAttribute(node.fontAsset)}">` +
+      `${escapeText(node.text)}</span>` +
       `</div>`
     );
   };
@@ -165,17 +208,15 @@ export function compileScene(
       });
     }
     const src = assetSrc(asset.path);
-    const imgStyle = [
-      'display:block',
-      'width:100%',
-      'height:100%',
+    emitWrapperRule(node);
+    pushRule(`[data-cg-id="${selectorId(node.id)}"] > img`, [
       `object-fit:${node.fit ?? 'cover'}`,
       `object-position:${node.position ?? '50% 50%'}`
-    ].join(';');
+    ]);
     return (
       `<div ${wrapperAttributes(node)}>` +
       `<img data-cg-asset="${escapeAttribute(node.asset)}" src="${escapeAttribute(src)}" ` +
-      `alt="${escapeAttribute(node.alt ?? '')}" style="${escapeAttribute(imgStyle)}">` +
+      `alt="${escapeAttribute(node.alt ?? '')}">` +
       `</div>`
     );
   };
@@ -186,11 +227,12 @@ export function compileScene(
     let markup = source;
     if (fit === 'cover' || fit === 'fill') {
       const ratio = fit === 'cover' ? 'xMidYMid slice' : 'none';
-      markup = markup.replace(/<svg\b([^>]*)>/i, (match, attrs: string) => {
+      markup = markup.replace(/<svg\b([^>]*)>/i, (_match, attrs: string) => {
         const cleaned = attrs.replace(/\spreserveAspectRatio="[^"]*"/i, '');
         return `<svg${cleaned} preserveAspectRatio="${ratio}">`;
       });
     }
+    emitWrapperRule(node);
     return (
       `<div ${wrapperAttributes(node)} data-cg-svg data-cg-fit="${fit}">` +
       `<template>${markup}</template>` +
@@ -200,22 +242,26 @@ export function compileScene(
 
   const emitCanvas = (node: CanvasNode): string => {
     canvasNodeIds.push(node.id);
-    const canvasStyle = 'display:block;width:100%;height:100%';
+    emitWrapperRule(node);
     return (
       `<div ${wrapperAttributes(node)}>` +
-      `<canvas data-cg-canvas-id="${escapeAttribute(node.id)}" style="${escapeAttribute(canvasStyle)}"></canvas>` +
+      `<canvas data-cg-canvas-id="${escapeAttribute(node.id)}"></canvas>` +
       `</div>`
     );
   };
 
   const emitNode = (node: SceneNode, sceneAssets: Scene['assets']): string => {
+    // `visible: false` nodes stay in the scene but are neither compiled nor rendered.
+    if (node.visible === false) return '';
     switch (node.type) {
       case 'group': {
         const group = node as GroupNode;
         const children = group.children.map((child) => emitNode(child, sceneAssets)).join('');
+        emitWrapperRule(group);
         return `<div ${wrapperAttributes(group)}>${children}</div>`;
       }
       case 'box':
+        emitWrapperRule(node);
         return `<div ${wrapperAttributes(node)}></div>`;
       case 'text':
         return emitText(node);
@@ -232,40 +278,68 @@ export function compileScene(
     }
   };
 
-  const stageBody = scene.root.children.map((child) => emitNode(child, scene.assets)).join('');
+  const rootVisible = scene.root.visible !== false;
+  const stageBody = rootVisible
+    ? scene.root.children.map((child) => emitNode(child, scene.assets)).join('')
+    : '';
+
+  if (rootVisible) {
+    const rootDeclarations: string[] = [];
+    if (scene.root.opacity !== undefined && scene.root.opacity !== 1) {
+      rootDeclarations.push(`opacity:${scene.root.opacity}`);
+    }
+    if (scene.root.rotation) rootDeclarations.push(`transform:rotate(${scene.root.rotation}deg)`);
+    if (scene.root.transformOrigin) rootDeclarations.push(`transform-origin:${scene.root.transformOrigin}`);
+    if (scene.root.blendMode && scene.root.blendMode !== 'normal') {
+      rootDeclarations.push(`mix-blend-mode:${scene.root.blendMode}`);
+    }
+    pushRule('#cg-stage', [...rootDeclarations, ...styleDeclarations(scene.root.style)]);
+    if (scene.root.clip) {
+      clipRules.push(`#cg-stage{overflow:hidden;border-radius:${px(scene.root.clip.radius)}}`);
+    }
+  }
 
   const fonts = scene.assets?.fonts ?? [];
   const fontFaces = fonts
-    .map((font) => {
-      const src = assetSrc(font.path);
-      if (assetMode === 'inline') requireAsset(font.path);
-      return (
-        `@font-face{font-family:'${fontFamilyOf(font.id)}';src:url('${src}');` +
+    .map(
+      (font) =>
+        `@font-face{font-family:'${fontAliasOf(font.id)}';src:url('${assetSrc(font.path)}');` +
         `font-weight:${font.weight};font-style:${font.style};font-display:block}`
-      );
-    })
+    )
     .join('\n');
 
   const tokenDeclarations = Object.entries(scene.tokens?.cssVariables ?? {})
     .map(([name, value]) => `${name}:${value}`)
     .join(';');
 
-  const stageStyles = (scene.styles ?? [])
-    .map((style) => `<style data-cg-stylesheet="${escapeAttribute(style.id)}">${escapeStyleBlock(requireSource(style.source.path, 'CSS'))}</style>`)
-    .join('\n');
-
   const background = scene.canvas.background ?? '#ffffff';
 
-  const baseStageCss =
+  const tokensCss =
     `:host{display:block}\n` +
     `#cg-stage{position:relative;width:${scene.canvas.width}px;height:${scene.canvas.height}px;` +
-    `overflow:hidden;background:${background}${tokenDeclarations ? `;${tokenDeclarations}` : ''}}\n` +
+    `overflow:hidden;background:${background}${tokenDeclarations ? `;${tokenDeclarations}` : ''}}`;
+
+  const baseCss =
     `[data-cg-id]{position:absolute;box-sizing:border-box;transform-origin:50% 50%}\n` +
-    `[data-cg-type="text"]{overflow:visible}`;
+    `[data-cg-type="text"]{overflow:visible}\n` +
+    `[data-cg-text]{display:block;flex:1 1 auto;min-width:0;margin:0}\n` +
+    `[data-cg-id] > img,[data-cg-id] > canvas{display:block;width:100%;height:100%}`;
+
+  const generatedCss = generatedRules.join('\n');
+  const clipCss = clipRules.join('\n');
+
+  const stageStyles = (scene.styles ?? [])
+    .map((style) => {
+      const css = rewriteCssUrls(requireSource(style.source.path, 'CSS'), resolveCssUrl);
+      return `<style data-cg-stylesheet="${escapeAttribute(style.id)}">${escapeStyleBlock(css)}</style>`;
+    })
+    .join('\n');
 
   const documentCss =
     `html,body{margin:0;padding:0;width:${scene.canvas.width}px;height:${scene.canvas.height}px;overflow:hidden}\n` +
     fontFaces;
+
+  const canvasNodes = collectCanvasNodes(scene).filter((node) => node.visible !== false);
 
   const config = {
     canvas: {
@@ -273,9 +347,10 @@ export function compileScene(
       height: scene.canvas.height,
       deviceScaleFactor: scene.canvas.deviceScaleFactor ?? 1
     },
-    fonts: fonts.map((font) => ({ id: font.id, family: fontFamilyOf(font.id) })),
+    tokens: scene.tokens?.cssVariables ?? {},
+    fonts: fonts.map((font) => ({ id: font.id, family: fontAliasOf(font.id) })),
     images: (scene.assets?.images ?? []).map((image) => ({ id: image.id, src: assetSrc(image.path) })),
-    canvases: collectCanvasNodes(scene).map((node) => ({
+    canvases: canvasNodes.map((node) => ({
       id: node.id,
       width: node.frame.width,
       height: node.frame.height,
@@ -285,7 +360,7 @@ export function compileScene(
     }))
   };
 
-  const canvasScripts = collectCanvasNodes(scene)
+  const canvasScripts = canvasNodes
     .map(
       (node) =>
         `<script data-cg-canvas-source="${escapeAttribute(node.id)}">` +
@@ -308,8 +383,11 @@ export function compileScene(
     `<body>\n` +
     `<div id="cg-host"></div>\n` +
     `<template id="cg-template">\n` +
-    `<style>${escapeStyleBlock(baseStageCss)}</style>\n` +
+    `<style data-cg-layer="tokens">${escapeStyleBlock(tokensCss)}</style>\n` +
+    `<style data-cg-layer="base">${escapeStyleBlock(baseCss)}</style>\n` +
+    `<style data-cg-layer="generated">${escapeStyleBlock(generatedCss)}</style>\n` +
     `${stageStyles}\n` +
+    `<style data-cg-layer="clip">${escapeStyleBlock(clipCss)}</style>\n` +
     `<div id="cg-stage" data-cg-width="${scene.canvas.width}" data-cg-height="${scene.canvas.height}">` +
     `${stageBody}</div>\n` +
     `</template>\n` +
@@ -332,3 +410,6 @@ function collectCanvasNodes(scene: Scene): CanvasNode[] {
   walk(scene.root);
   return out;
 }
+
+/** Normalized CSS property name for a style key; exported for tests and tooling. */
+export { toCssPropertyName };

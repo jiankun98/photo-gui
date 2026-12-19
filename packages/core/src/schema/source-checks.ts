@@ -5,8 +5,8 @@
 
 import * as acorn from 'acorn';
 import * as csstree from 'css-tree';
-import { DOMParser } from '@xmldom/xmldom';
 import type { CgErrorShape } from './errors.js';
+import { parseSvgDocument, scanSvgMovableItems } from './svg-items.js';
 
 function issue(
   code: string,
@@ -19,12 +19,21 @@ function issue(
 
 const REMOTE_URL = /^(?:[a-z][a-z0-9+.-]*:|\/\/|\/)/i;
 
+/**
+ * `url()` inside scene-level CSS (and SVG inline `style` attributes).
+ *
+ * Docs only forbid REMOTE urls here (`06-render-pipeline.md` §6.4, `08-security-determinism.md` §4.1);
+ * the `data:` ban is scoped to node `style` maps (ADR 0009 §3, `03-scene-format.md` §4.10,
+ * `08-security-determinism.md` §4.4). Inline `data:image/*` is therefore allowed in sources,
+ * and is never fetched from the network.
+ */
 function isAllowedCssUrl(raw: string): boolean {
   const value = raw.trim().replace(/^['"]|['"]$/g, '');
   if (value === '') return false;
-  if (value.startsWith('data:image/')) return true;
+  if (value.startsWith('#')) return true;
+  if (/^data:image\//i.test(value)) return true;
   if (REMOTE_URL.test(value)) return false;
-  if (value.includes('..')) return false;
+  if (value.includes('..') || value.includes('\\')) return false;
   return true;
 }
 
@@ -143,30 +152,30 @@ interface XmlAttributeLike {
 interface XmlNodeLike {
   nodeType: number;
   nodeName: string;
+  nodeValue?: string | null;
   childNodes: { length: number; item(index: number): XmlNodeLike | null };
   attributes?: { length: number; item(index: number): XmlAttributeLike | null };
+}
+
+function textContentOf(node: XmlNodeLike): string {
+  let out = '';
+  const children = node.childNodes;
+  for (let i = 0; i < children.length; i += 1) {
+    const child = children.item(i);
+    if (!child) continue;
+    if (child.nodeType === 3 || child.nodeType === 4) out += child.nodeValue ?? '';
+    else out += textContentOf(child);
+  }
+  return out;
 }
 
 /** SVG must be static, script-free and self-contained. */
 export function checkSvgSource(svg: string, path: string): CgErrorShape[] {
   const errors: CgErrorShape[] = [];
-  const parseErrors: string[] = [];
-  const parserOptions = {
-    onError: (level: string, message: unknown) => {
-      if (level === 'error' || level === 'fatalError') parseErrors.push(String(message));
-    }
-  };
-  const doc = new DOMParser(parserOptions as never).parseFromString(svg, 'image/svg+xml');
+  const parsed = parseSvgDocument(svg, path);
+  if (parsed.errors.length > 0 || !parsed.root) return parsed.errors;
 
-  if (parseErrors.length > 0) {
-    return [
-      issue('SOURCE_SVG_PARSE_ERROR', `SVG cannot be parsed: ${parseErrors[0]}`, path, {
-        suggestion: 'Provide well-formed XML with a single <svg> root'
-      })
-    ];
-  }
-
-  const root = (doc as unknown as { documentElement: XmlNodeLike | null }).documentElement;
+  const root = parsed.root as unknown as XmlNodeLike;
   if (!root || root.nodeName.toLowerCase() !== 'svg') {
     return [
       issue('SOURCE_SVG_ROOT_INVALID', 'SVG root element must be <svg>', path, {
@@ -222,6 +231,12 @@ export function checkSvgSource(svg: string, path: string): CgErrorShape[] {
           }
         }
       }
+
+      // An inline <style> element carries the same CSS contract as a scene stylesheet:
+      // no @import, animation, transition, position:fixed, remote url() or generated text.
+      if (name === 'style') {
+        errors.push(...checkCssSource(textContentOf(node), path));
+      }
     }
     const children = node.childNodes;
     for (let i = 0; i < children.length; i += 1) {
@@ -231,6 +246,10 @@ export function checkSvgSource(svg: string, path: string): CgErrorShape[] {
   };
 
   visit(root);
+
+  // Movable items declared with data-cg-item must be addressable and paintable.
+  errors.push(...scanSvgMovableItems(svg, path).errors);
+
   return errors;
 }
 

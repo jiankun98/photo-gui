@@ -3,6 +3,10 @@
  * HTML, PNG and .cgpkg are derived artifacts.
  */
 
+import type { StyleMap } from './style.js';
+
+export type { StyleMap, StyleValue, TextVerticalAlign } from './style.js';
+
 export const SCENE_FORMAT = 'canvas-gui.scene';
 export const SCENE_SCHEMA_VERSION = 1;
 
@@ -46,6 +50,11 @@ export interface NodeBase {
   transformOrigin?: string;
   frame: Frame;
   clip?: Clip | null;
+  /**
+   * Open CSS declaration map (ADR 0009). Keys are camelCase/kebab-case CSS property names
+   * or `--*` custom properties; values are strings or finite numbers.
+   */
+  style?: StyleMap;
 }
 
 export interface GroupNode extends NodeBase {
@@ -57,33 +66,19 @@ export interface BoxNode extends NodeBase {
   type: 'box';
 }
 
-export type TextAlign = 'left' | 'center' | 'right' | 'justify';
-export type VerticalAlign = 'top' | 'middle' | 'bottom';
-export type WritingMode = 'horizontal-tb' | 'vertical-rl' | 'vertical-lr';
-export type WhiteSpace = 'normal' | 'nowrap' | 'pre' | 'pre-wrap';
-
-export interface TextStyle {
-  fontFamily?: string;
-  fontSize: number;
-  fontWeight?: number;
-  fontStyle?: 'normal' | 'italic';
-  lineHeight?: number;
-  letterSpacing?: number;
-  textAlign?: TextAlign;
-  verticalAlign?: VerticalAlign;
-  writingMode?: WritingMode;
-  color: string;
-  whiteSpace?: WhiteSpace;
-}
-
+/**
+ * Text nodes carry only `text` and `fontAsset` as structural fields.
+ * Every typographic and decorative parameter lives in the node `style` map.
+ */
 export interface TextNode extends NodeBase {
   type: 'text';
   text: string;
   fontAsset: string;
-  style: TextStyle;
 }
 
-export type ImageFit = 'cover' | 'contain' | 'fill' | 'none';
+export type ImageFit = 'cover' | 'contain' | 'fill' | 'none' | 'scale-down';
+
+export const IMAGE_FITS: readonly ImageFit[] = ['cover', 'contain', 'fill', 'none', 'scale-down'];
 
 export interface ImageNode extends NodeBase {
   type: 'image';
@@ -99,6 +94,8 @@ export interface SourceRef {
 }
 
 export type SvgFit = 'contain' | 'cover' | 'fill' | 'none';
+
+export const SVG_FITS: readonly SvgFit[] = ['contain', 'cover', 'fill', 'none'];
 
 export interface SvgNode extends NodeBase {
   type: 'svg';

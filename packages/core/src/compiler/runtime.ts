@@ -10,7 +10,15 @@ export const CANVAS_RUNTIME_SOURCE = String.raw`(function () {
   'use strict';
 
   var registry = new Map();
-  var state = { ready: false, fonts: [], images: [], canvases: [], errors: [], warnings: [] };
+  var state = {
+    ready: false,
+    fonts: [],
+    images: [],
+    svgs: [],
+    canvases: [],
+    errors: [],
+    warnings: []
+  };
   var resolvers = [];
 
   window.__CG_STATE__ = state;
@@ -53,8 +61,13 @@ export const CANVAS_RUNTIME_SOURCE = String.raw`(function () {
     return shadow;
   }
 
-  function isolateSvg(shadow) {
+  function isolateSvg(shadow, tokens) {
     var wrappers = shadow.querySelectorAll('[data-cg-svg]');
+    var declarations = Object.keys(tokens || {})
+      .map(function (name) {
+        return name + ':' + tokens[name];
+      })
+      .join(';');
     for (var i = 0; i < wrappers.length; i += 1) {
       var wrapper = wrappers[i];
       var tpl = wrapper.querySelector('template');
@@ -63,10 +76,17 @@ export const CANVAS_RUNTIME_SOURCE = String.raw`(function () {
       var style = document.createElement('style');
       var fit = wrapper.getAttribute('data-cg-fit') || 'contain';
       style.textContent =
-        'svg{display:block;width:100%;height:100%}' + (fit === 'none' ? 'svg{width:auto;height:auto}' : '');
+        ':host{display:block;width:100%;height:100%' +
+        (declarations ? ';' + declarations : '') +
+        '}' +
+        'svg{display:block;width:100%;height:100%}' +
+        (fit === 'none'
+          ? ':host{display:flex;align-items:center;justify-content:center}svg{width:auto;height:auto;max-width:100%;max-height:100%}'
+          : '');
       root.appendChild(style);
       root.appendChild(tpl.content.cloneNode(true));
       wrapper.removeChild(tpl);
+      state.svgs.push({ id: wrapper.getAttribute('data-cg-id') || undefined, status: 'isolated', fit: fit });
     }
   }
 
@@ -186,7 +206,7 @@ export const CANVAS_RUNTIME_SOURCE = String.raw`(function () {
   async function start() {
     var config = readConfig();
     var shadow = buildStage();
-    isolateSvg(shadow);
+    isolateSvg(shadow, config.tokens);
     await loadFonts(config);
     var decoded = await loadImages(config, shadow);
     await runCanvases(config, shadow, decoded);

@@ -5,9 +5,11 @@
 
 import {
   BLEND_MODES,
+  IMAGE_FITS,
   NODE_TYPES,
   SCENE_FORMAT,
   SCENE_SCHEMA_VERSION,
+  SVG_FITS,
   isGroupNode,
   sourceKindOf,
   type CanvasNode,
@@ -23,6 +25,7 @@ import { LIMITS } from './limits.js';
 import { checkRelativePath, checkSourcePath } from './paths.js';
 import { validateSceneEnvelope } from './scene-schema.js';
 import { checkCanvasSource, checkCssSource, checkSvgSource } from './source-checks.js';
+import { findUnsafeStyleValue, validateStyleMap } from './style.js';
 
 export interface ValidateSceneOptions {
   /** Source contents by package path; enables content checks and existence checks. */
@@ -196,6 +199,7 @@ export function validateScene(value: unknown, options: ValidateSceneOptions = {}
 
   const nodeIds = new Set<string>();
   let nodeCount = 0;
+  const imageAssetPaths = new Set<string>((scene.assets?.images ?? []).map((image) => image.path));
 
   const visit = (node: SceneNode, path: string, depth: number, offsetX: number, offsetY: number): void => {
     nodeCount += 1;
@@ -257,6 +261,17 @@ export function validateScene(value: unknown, options: ValidateSceneOptions = {}
         })
       );
     }
+    if (node.transformOrigin !== undefined) {
+      const unsafe = typeof node.transformOrigin === 'string' ? findUnsafeStyleValue(node.transformOrigin) : 'must be a string';
+      if (unsafe) {
+        errors.push(
+          err('SCENE_INVALID_TRANSFORM_ORIGIN', `transformOrigin is invalid: ${unsafe}`, {
+            nodeId,
+            path: `${path}.transformOrigin`
+          })
+        );
+      }
+    }
     if (node.classes !== undefined) {
       if (!Array.isArray(node.classes)) {
         errors.push(err('SCENE_INVALID_CLASSES', 'classes must be an array of strings', { nodeId, path: `${path}.classes` }));
@@ -297,6 +312,17 @@ export function validateScene(value: unknown, options: ValidateSceneOptions = {}
           })
         );
       }
+    }
+
+    if (node.style !== undefined) {
+      errors.push(
+        ...validateStyleMap(node.style, {
+          nodeId,
+          path: `${path}.style`,
+          allowTextVerticalAlign: node.type === 'text',
+          imageAssetPaths
+        })
+      );
     }
 
     const absoluteX = offsetX + (isFiniteNumber(node.frame?.x) ? node.frame.x : 0);
@@ -352,31 +378,21 @@ export function validateScene(value: unknown, options: ValidateSceneOptions = {}
             })
           );
         }
-        if (!fontIds.has(node.fontAsset)) {
+        if (typeof node.fontAsset !== 'string' || node.fontAsset.length === 0) {
+          errors.push(
+            err('SCENE_FONT_REQUIRED', 'text.fontAsset is required and must reference a registered font', {
+              nodeId,
+              path: `${path}.fontAsset`,
+              suggestion: 'Register a font in assets.fonts and reference its id'
+            })
+          );
+        } else if (!fontIds.has(node.fontAsset)) {
           errors.push(
             err('SCENE_FONT_NOT_FOUND', `text node references unknown font asset "${node.fontAsset}"`, {
               nodeId,
               path: `${path}.fontAsset`
             })
           );
-        }
-        const style = node.style as unknown as Record<string, unknown> | undefined;
-        if (!style || typeof style !== 'object') {
-          errors.push(err('SCENE_TEXT_STYLE_INVALID', 'text.style is required', { nodeId, path: `${path}.style` }));
-        } else {
-          if (!isFiniteNumber(style.fontSize) || style.fontSize <= 0) {
-            errors.push(
-              err('SCENE_TEXT_STYLE_INVALID', 'style.fontSize must be a positive number', {
-                nodeId,
-                path: `${path}.style.fontSize`
-              })
-            );
-          }
-          if (typeof style.color !== 'string' || style.color.length === 0) {
-            errors.push(
-              err('SCENE_TEXT_STYLE_INVALID', 'style.color is required', { nodeId, path: `${path}.style.color` })
-            );
-          }
         }
         break;
       }
@@ -389,13 +405,28 @@ export function validateScene(value: unknown, options: ValidateSceneOptions = {}
             })
           );
         }
-        if (node.fit !== undefined && !['cover', 'contain', 'fill', 'none'].includes(node.fit)) {
-          errors.push(err('SCENE_IMAGE_FIT_INVALID', `fit "${node.fit}" is not supported`, { nodeId, path: `${path}.fit` }));
+        if (node.fit !== undefined && !IMAGE_FITS.includes(node.fit)) {
+          errors.push(
+            err('SCENE_IMAGE_FIT_INVALID', `fit "${node.fit}" is not supported`, { nodeId, path: `${path}.fit` })
+          );
+        }
+        if (node.position !== undefined && typeof node.position !== 'string') {
+          errors.push(
+            err('SCENE_IMAGE_POSITION_INVALID', 'position must be an object-position string', {
+              nodeId,
+              path: `${path}.position`
+            })
+          );
         }
         break;
       }
       case 'svg': {
         const svgNode = node as SvgNode;
+        if (svgNode.fit !== undefined && !SVG_FITS.includes(svgNode.fit)) {
+          errors.push(
+            err('SCENE_SVG_FIT_INVALID', `fit "${svgNode.fit}" is not supported`, { nodeId, path: `${path}.fit` })
+          );
+        }
         if (validateSourceRef(svgNode.source, '.svg', nodeId, `${path}.source`, errors) && sources) {
           referencedSources.add(svgNode.source.path);
           const content = sources.get(svgNode.source.path);
