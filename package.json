@@ -9,6 +9,10 @@
     "typecheck": "tsc -b --pretty false",
     "test": "vitest run",
     "test:watch": "vitest",
+    "web:dev": "pnpm --filter @canvas-gui/web dev",
+    "web:build": "pnpm --filter @canvas-gui/web build",
+    "web:preview": "pnpm --filter @canvas-gui/web preview",
+    "web:typecheck": "pnpm --filter @canvas-gui/web typecheck",
     "cg": "node packages/agent/dist/cli/main.js",
     "cg-mcp": "node packages/agent/dist/mcp/main.js",
     "clean": "node -e \"const fs=require('fs');for(const p of ['packages/core/dist','packages/agent/dist','tsconfig.tsbuildinfo'])try{fs.rmSync(p,{recursive:true,force:true})}catch{}\""
