@@ -1,0 +1,52 @@
+{
+  "name": "@canvas-gui/core",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Schema, scene model, compiler, renderer and .cgpkg package format for canvas-gui.",
+  "exports": {
+    "./schema": {
+      "types": "./dist/schema/index.d.ts",
+      "import": "./dist/schema/index.js"
+    },
+    "./scene": {
+      "types": "./dist/scene/index.d.ts",
+      "import": "./dist/scene/index.js"
+    },
+    "./compile": {
+      "types": "./dist/compiler/index.d.ts",
+      "import": "./dist/compiler/index.js"
+    },
+    "./render": {
+      "types": "./dist/renderer/index.d.ts",
+      "import": "./dist/renderer/index.js"
+    },
+    "./package": {
+      "types": "./dist/package/index.d.ts",
+      "import": "./dist/package/index.js"
+    },
+    "./package/browser": {
+      "types": "./dist/package/browser.d.ts",
+      "import": "./dist/package/browser.js"
+    }
+  },
+  "files": ["dist"],
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc -b --pretty false"
+  },
+  "dependencies": {
+    "@noble/hashes": "1.8.0",
+    "@xmldom/xmldom": "0.9.12",
+    "acorn": "8.19.2",
+    "ajv": "8.20.0",
+    "ajv-formats": "3.0.1",
+    "css-tree": "3.2.1",
+    "fflate": "0.8.4",
+    "image-size": "2.4.0",
+    "playwright-core": "1.57.0",
+    "pngjs": "7.0.0"
+  },
+  "devDependencies": {
+    "@types/css-tree": "3.2.0"
+  }
+}
