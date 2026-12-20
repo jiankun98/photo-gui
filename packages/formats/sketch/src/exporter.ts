@@ -116,6 +116,39 @@ function colorJsonOrFallback(
   return { _class: 'color', red: 0, green: 0, blue: 0, alpha: 1 };
 }
 
+/**
+ * Sketch 填充对象的完整字段集。
+ *
+ * 真实 Sketch 文件里**每种** fillType 的字段都齐全（color / gradient / noiseIndex /
+ * noiseIntensity / patternFillType / patternTileScale），与实际使用的填充类型无关。
+ * 只写用得上的字段时，Figma 的 .sketch 导入器可能无法识别填充——表现为图层存在但
+ * 图片/颜色不渲染。缺省值取自真实文件（macOS UI Kit）中 6 个图片填充的共同取值。
+ */
+function fillDefaults(): Record<string, unknown> {
+  return {
+    _class: 'fill',
+    isEnabled: true,
+    fillType: 0,
+    color: { _class: 'color', alpha: 1, blue: 0.847, green: 0.847, red: 0.847 },
+    gradient: {
+      _class: 'gradient',
+      elipseLength: 0,
+      from: '{0.5, 0}',
+      gradientType: 0,
+      to: '{0.5, 1}',
+      stops: [
+        { _class: 'gradientStop', position: 0, color: { _class: 'color', alpha: 1, blue: 1, green: 1, red: 1 } },
+        { _class: 'gradientStop', position: 1, color: { _class: 'color', alpha: 1, blue: 0, green: 0, red: 0 } }
+      ]
+    },
+    noiseIndex: 0,
+    noiseIntensity: 0,
+    patternFillType: 1,
+    patternTileScale: 1,
+    contextSettings: { _class: 'graphicsContextSettings', blendMode: 0, opacity: 1 }
+  };
+}
+
 async function mapFills(
   fills: UddFill[] | undefined,
   node: UddNode,
@@ -126,8 +159,7 @@ async function mapFills(
     if (fill.enabled === false) continue;
     if (fill.type === 'solid') {
       out.push({
-        _class: 'fill',
-        isEnabled: true,
+        ...fillDefaults(),
         fillType: 0,
         color: colorJsonOrFallback(fill.color, ctx, 'fill.color', node.id),
         contextSettings: {
@@ -147,11 +179,11 @@ async function mapFills(
       const from = fill.from ?? { x: 0, y: 0 };
       const to = fill.to ?? { x: 1, y: 1 };
       out.push({
-        _class: 'fill',
-        isEnabled: true,
+        ...fillDefaults(),
         fillType: 1,
         gradient: {
           _class: 'gradient',
+          elipseLength: 0,
           gradientType: fill.gradientType === 'radial' ? 1 : fill.gradientType === 'angular' ? 2 : 0,
           from: `{${from.x}, ${from.y}}`,
           to: `{${to.x}, ${to.y}}`,
@@ -169,8 +201,7 @@ async function mapFills(
       const patternFillType =
         fill.fit === 'tile' ? 0 : fill.fit === 'fill' ? 2 : fill.fit === 'contain' ? 3 : 1;
       out.push({
-        _class: 'fill',
-        isEnabled: true,
+        ...fillDefaults(),
         fillType: 4,
         image: {
           _class: 'MSJSONFileReference',
@@ -902,8 +933,7 @@ async function convertNode(
     const style = layer.style as Record<string, unknown>;
     style.fills = [
       {
-        _class: 'fill',
-        isEnabled: true,
+        ...fillDefaults(),
         fillType: 4,
         image: {
           _class: 'MSJSONFileReference',
@@ -911,12 +941,7 @@ async function convertNode(
           _ref: ref
         },
         patternFillType,
-        patternTileScale: 1,
-        contextSettings: {
-          _class: 'graphicsContextSettings',
-          blendMode: 0,
-          opacity: 1
-        }
+        patternTileScale: 1
       }
     ];
     return layer;
