@@ -893,8 +893,9 @@ async function convertNode(
         _ref: ref
       },
       fillReplacesImage: false,
-      intendedDPI: 72,
-      clippingMask: '{{0, 0}, {1, 1}}'
+      intendedDPI: 72
+      // 注意：不要写 clippingMask。它是 shape/path 层的字段，Sketch 的 bitmap 层没有；
+      // 早期版本写成字符串 '{{0, 0}, {1, 1}}'，导致 Figma 导入时整层被跳过（只显示文字）。
     });
   }
 

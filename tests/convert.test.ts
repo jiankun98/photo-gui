@@ -7,6 +7,7 @@ import { MemoryAssetStore, createUddDocument, projectUddToScene, validateUddDocu
 import {
   decodePngRgba,
   encodePngRgba,
+  readFormatZip,
   writeFormatZip,
   type Diagnostic
 } from '@canvas-gui/formats-shared';
@@ -941,5 +942,82 @@ describe('.cgpkg -> design formats', () => {
     const data = converted.data!;
     expect(data.unsupported.some((item) => item.feature === 'scene.svg')).toBe(false);
     expect(data.degraded.some((item) => item.feature === 'scene.svg' && item.strategy === 'rasterize')).toBe(true);
+  });
+});
+
+describe('Sketch bitmap layer shape', () => {
+  it('writes no clippingMask on bitmap layers', async () => {
+    // 回归：早期导出器给 bitmap 层写了字符串 clippingMask '{{0, 0}, {1, 1}}'。
+    // Sketch 的 bitmap 层没有这个字段（它属于 shape/path 层），Figma 导入时
+    // 会整层跳过，表现为"只有文字层、图片层全丢"。
+    const store = new MemoryAssetStore();
+    const png = encodePngRgba(2, 2, new Uint8Array(2 * 2 * 4).fill(200))!;
+    const stored = await store.put(png, 'image/png');
+    const doc = createUddDocument({
+      format: 'sketch',
+      fileName: 'bitmap.sketch',
+      mime: 'application/vnd.sketch',
+      sha256: 'e'.repeat(64),
+      byteLength: 1,
+      importer: 'test',
+      importerVersion: '0.1.0'
+    });
+    doc.pages = [
+      {
+        id: 'page-1',
+        name: 'Page',
+        children: [
+          {
+            id: 'board',
+            kind: 'frame',
+            name: 'Board',
+            frame: { x: 0, y: 0, width: 40, height: 30 },
+            opacity: 1,
+            visible: true,
+            locked: false,
+            children: [
+              {
+                id: 'photo',
+                kind: 'image',
+                name: 'Photo',
+                frame: { x: 0, y: 0, width: 40, height: 30 },
+                opacity: 1,
+                visible: true,
+                locked: false,
+                image: { assetId: 'photo' }
+              }
+            ]
+          }
+        ]
+      }
+    ];
+    doc.assets.images.push({
+      id: 'photo',
+      name: 'photo.png',
+      mime: 'image/png',
+      sha256: stored.sha256,
+      byteLength: stored.byteLength,
+      width: 2,
+      height: 2,
+      source: 'test'
+    });
+
+    const exported = await exportSketch(doc, { fileName: 'bitmap.sketch', assets: store });
+    expect(exported.ok).toBe(true);
+    const files = readFormatZip(exported.data!.bytes).files;
+    const pageName = [...files.keys()].find((name) => name.startsWith('pages/'))!;
+    const page = JSON.parse(new TextDecoder().decode(files.get(pageName)!)) as Record<string, unknown>;
+
+    let bitmaps = 0;
+    const walk = (node: Record<string, unknown>): void => {
+      if (node._class === 'bitmap') {
+        bitmaps += 1;
+        expect(node.clippingMask).toBeUndefined();
+        expect(node.image).toBeDefined();
+      }
+      for (const child of (node.layers ?? []) as Record<string, unknown>[]) walk(child);
+    };
+    walk(page);
+    expect(bitmaps).toBe(1);
   });
 });
