@@ -12,6 +12,12 @@
   },
   "dependencies": {
     "@canvas-gui/core": "workspace:*",
+    "@canvas-gui/document": "workspace:*",
+    "@canvas-gui/formats-convert": "workspace:*",
+    "@canvas-gui/formats-figma": "workspace:*",
+    "@canvas-gui/formats-psd": "workspace:*",
+    "@canvas-gui/formats-shared": "workspace:*",
+    "@canvas-gui/formats-sketch": "workspace:*",
     "@canvas-gui/widget": "workspace:*",
     "@zumer/snapdom": "^3.10.2",
     "react": "^19.0.0",

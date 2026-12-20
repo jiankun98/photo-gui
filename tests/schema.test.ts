@@ -4,6 +4,7 @@ import {
   checkStyleProperty,
   styleMapToDeclarations,
   toCssPropertyName,
+  toErrorShape,
   validateScene,
   validateStyleMap,
   type Scene,
@@ -160,5 +161,40 @@ describe('scene validation', () => {
     });
     const result = validateScene(scene);
     expect(result.errors.some((error) => error.code === 'STYLE_PROPERTY_REJECTED')).toBe(true);
+  });
+});
+
+describe('toErrorShape', () => {
+  it('passes through an already-shaped error object', () => {
+    // 回归：Result.errors 里的元素已是 CgErrorShape，早期实现会退化成
+    // String(obj) === "[object Object]"，在 CLI 上丢掉 code/stage/message。
+    const shape = {
+      code: 'PSD_EXPORT_EMPTY_CANVAS',
+      message: 'Selected page/artboard has no positive canvas size',
+      stage: 'format.psd.export'
+    };
+    expect(toErrorShape(shape)).toEqual(shape);
+  });
+
+  it('keeps optional nodeId and path on a shaped error', () => {
+    const shape = {
+      code: 'X',
+      message: 'y',
+      stage: 'z',
+      nodeId: 'node-1',
+      path: 'layers/0'
+    };
+    expect(toErrorShape(shape)).toEqual(shape);
+  });
+
+  it('still wraps Error instances and unknown values', () => {
+    expect(toErrorShape(new Error('boom'))).toMatchObject({
+      code: 'INTERNAL_ERROR',
+      message: 'boom'
+    });
+    expect(toErrorShape('plain')).toMatchObject({
+      code: 'INTERNAL_ERROR',
+      message: 'plain'
+    });
   });
 });

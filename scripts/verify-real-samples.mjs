@@ -18,11 +18,15 @@
  */
 
 import { createHash } from 'node:crypto';
+import { execFile } from 'node:child_process';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const cliMain = path.join(repoRoot, 'packages/agent/dist/cli/main.js');
@@ -96,18 +100,19 @@ async function download(sample, dir, offline) {
   if (offline) {
     return { status: 'missing', bytes: null, actual: null };
   }
-  let response;
+  // 用 curl 而非 fetch：Node 内置 fetch 不读取 HTTPS_PROXY 等环境变量，
+  // 且本仓库未依赖 undici；curl 可通过 -x 或环境变量走代理。
+  const proxy = process.env.CG_HTTPS_PROXY ?? process.env.HTTPS_PROXY ?? process.env.https_proxy;
+  const args = ['-sS', '-L', '--fail', '--max-time', '120', '-o', target, sample.url];
+  if (proxy) args.unshift('-x', proxy);
   try {
-    response = await fetch(sample.url);
+    await execFileAsync('curl', args);
   } catch (error) {
     // 网络受限（沙箱/代理）时不要中断整轮验证，记录原因后跳过该样本。
-    return { status: `network-error: ${error?.cause?.code ?? error?.message ?? 'unknown'}`, bytes: null, actual: null };
+    const reason = String(error?.stderr ?? error?.message ?? 'unknown').trim().split('\n').at(-1) ?? 'unknown';
+    return { status: `network-error: ${reason}`, bytes: null, actual: null };
   }
-  if (!response.ok) {
-    return { status: `http-${response.status}`, bytes: null, actual: null };
-  }
-  const bytes = new Uint8Array(await response.arrayBuffer());
-  await fs.writeFile(target, bytes);
+  const bytes = new Uint8Array(await fs.readFile(target));
   return { status: 'downloaded', bytes, actual: sha256(bytes) };
 }
 
@@ -136,12 +141,17 @@ function runConvert(input, to, output, reportPath) {
     child.stderr.on('data', (chunk) => {
       stderr += String(chunk);
     });
-    child.on('close', (code) => {
+    child.on('close', async (code) => {
+      // 优先读取 --report 落盘的 JSON（CLI stdout 是格式化 JSON，整段 parse 不可靠）。
       let report = null;
       try {
-        report = JSON.parse(stdout.trim().split('\n').at(-1) ?? 'null');
+        report = JSON.parse(await fs.readFile(reportPath, 'utf8'));
       } catch {
-        report = null;
+        try {
+          report = JSON.parse(stdout);
+        } catch {
+          report = null;
+        }
       }
       resolve({ code, report, stderr: stderr.trim(), ms: Date.now() - started });
     });
@@ -195,12 +205,16 @@ async function main() {
         const outputBytes = (await exists(outputPath))
           ? new Uint8Array(await fs.readFile(outputPath))
           : null;
+        // 空页面文档没有画布尺寸，导出 PSD 会被合理拒绝；这属于预期行为而非缺陷。
+        const expectedRejection = run.report?.error?.code === 'PSD_EXPORT_EMPTY_CANVAS';
 
         entry.conversions.push({
           to,
           exitCode: run.code,
           ms: run.ms,
           ok: run.code === 0 && Boolean(run.report?.ok),
+          expectedRejection,
+          errorCode: run.report?.error?.code ?? null,
           output: outputPath,
           outputBytes: outputBytes ? outputBytes.byteLength : null,
           outputSha256: outputBytes ? sha256(outputBytes) : null,
@@ -238,9 +252,12 @@ async function main() {
     }
 
     results.push(entry);
+    const okCount = entry.conversions.filter((c) => c.ok).length;
+    const rejectedCount = entry.conversions.filter((c) => c.expectedRejection).length;
     const verdict = !downloaded.bytes
       ? `跳过（${downloaded.status}）`
-      : `sha256 ${entry.sha256Match ? '一致' : '不一致'}，转换 ${entry.conversions.filter((c) => c.ok).length}/${entry.conversions.length} 成功`;
+      : `sha256 ${entry.sha256Match ? '一致' : '不一致'}，转换 ${okCount}/${entry.conversions.length} 成功` +
+        (rejectedCount > 0 ? `，${rejectedCount} 项预期内拒绝（空画布）` : '');
     console.log(`- ${sample.name}: ${verdict}`);
   }
 
@@ -260,7 +277,8 @@ async function main() {
   const failures = results.filter(
     (entry) =>
       entry.bytes !== null &&
-      (entry.sha256Match === false || entry.conversions.some((c) => !c.ok))
+      (entry.sha256Match === false ||
+        entry.conversions.some((c) => !c.ok && !c.expectedRejection))
   );
   console.log(`\n报告：${summaryPath}`);
   if (unavailable.length > 0) {

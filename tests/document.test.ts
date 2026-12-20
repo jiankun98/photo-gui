@@ -291,6 +291,59 @@ describe('UDD -> Scene projection', () => {
     expect(result.errors[0]?.code).toBe('UDD_PROJECTION_FONT_MISSING');
   });
 
+  it('falls back to host font families when allowSystemFonts is set', async () => {
+    // 浏览器编辑器没有可靠的字体字节来源；开启 allowSystemFonts 后文字仍应可投影。
+    const doc = baseDoc();
+    doc.pages = [
+      {
+        id: 'page-1',
+        name: 'Page 1',
+        children: [
+          {
+            id: 'board',
+            kind: 'frame',
+            name: 'Board',
+            frame: { x: 0, y: 0, width: 100, height: 100 },
+            opacity: 1,
+            visible: true,
+            locked: false,
+            children: [
+              {
+                id: 'text-1',
+                kind: 'text',
+                name: 'Text',
+                frame: { x: 0, y: 0, width: 80, height: 20 },
+                opacity: 1,
+                visible: true,
+                locked: false,
+                text: { runs: [{ text: 'Hi', style: { fontFamily: 'Arial-BoldMT', fontWeight: 700 } }] }
+              }
+            ]
+          }
+        ]
+      }
+    ];
+
+    const result = await projectUddToScene(doc, { allowSystemFonts: true });
+    expect(result.ok).toBe(true);
+    const data = result.data!;
+    const textNode = data.scene.root.children
+      .flatMap((node) => (node.type === 'group' ? node.children : [node]))
+      .find((node) => node.type === 'text');
+    expect(textNode?.type).toBe('text');
+    if (textNode?.type === 'text') {
+      expect(textNode.fontAsset).toBeTruthy();
+      expect(String(textNode.style?.fontFamily)).toContain('Arial-BoldMT');
+      expect(String(textNode.style?.fontFamily)).toContain('sans-serif');
+    }
+    // 占位字体资产不产出字节，因此不写入 assets。
+    const font = data.scene.assets?.fonts?.[0];
+    expect(font?.source).toBe('system-fallback');
+    expect(data.assets.has(font!.path)).toBe(false);
+    // 必须记录降级，不能让用户误以为字体被完整保留。
+    expect(data.degraded.some((record) => record.feature === 'font.bytes-missing')).toBe(true);
+  });
+
   it('projects 1000 nodes deterministically', async () => {
     const doc = baseDoc();
     const children: UddNode[] = [];

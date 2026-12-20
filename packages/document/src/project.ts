@@ -72,6 +72,20 @@ export interface ProjectSceneOptions {
   assets?: AssetStore;
   resolveFont?: ProjectFontResolver;
   defaultFont?: ProjectFont;
+  /**
+   * 允许在拿不到字体字节时回退到 CSS 字体族，而不是让文字节点投影失败。
+   *
+   * 浏览器编辑器没有可靠的字体文件来源（系统字体不能读、仓库也不内置字体），
+   * 若不放开这一项，任何含文字的设计文件都无法投影。开启后会：
+   *   - 注册一个**无字节**的占位字体资产（`fontAsset` 仍满足 schema 引用约束）；
+   *   - 把 `style.fontFamily` 写成请求的族名 + 通用后备，由宿主环境解析；
+   *   - 记录 `font.bytes-missing` 降级，提示排版与原文件可能不一致。
+   *
+   * 导出/确定性渲染路径不要开启此项；它只用于交互式预览。
+   */
+  allowSystemFonts?: boolean;
+  /** `allowSystemFonts` 时追加的通用字体族，默认 `sans-serif`。 */
+  systemFontFallback?: string;
 }
 
 export interface ProjectedScene {
@@ -556,7 +570,33 @@ export async function projectUddToScene(
     let resolved: ProjectFont | undefined;
     if (options.resolveFont) resolved = await options.resolveFont(request);
     if (!resolved) resolved = options.defaultFont;
-    if (!resolved) return undefined;
+    if (!resolved) {
+      if (!options.allowSystemFonts) return undefined;
+      // 无字体字节时注册占位资产：schema 要求 text.fontAsset 引用已注册字体，
+      // 这里给出一个无字节资产，由 style.fontFamily 交给宿主解析。
+      const fallback = options.systemFontFallback ?? 'sans-serif';
+      const family = request.family && request.family.trim() !== '' ? request.family : fallback;
+      const weight = Math.max(1, Math.min(1000, Math.round(request.weight ?? 400)));
+      const style: 'normal' | 'italic' = request.italic ? 'italic' : 'normal';
+      const key = `system|${family}|${weight}|${style}`;
+      const cached = fontCache.get(key);
+      if (cached) return { font: { family, bytes: new Uint8Array() }, asset: cached };
+      const id = `font-${sceneFonts.length + 1}`;
+      const asset: FontAsset = {
+        id,
+        path: `assets/fonts/${id}.system`,
+        mime: 'font/ttf',
+        sha256: sha256OfBytes(new Uint8Array()),
+        family,
+        weight,
+        style,
+        license: 'system',
+        source: 'system-fallback'
+      };
+      sceneFonts.push(asset);
+      fontCache.set(key, asset);
+      return { font: { family, bytes: new Uint8Array() }, asset };
+    }
     const weight = Math.max(1, Math.min(1000, Math.round(resolved.weight ?? request.weight ?? 400)));
     const style: 'normal' | 'italic' = resolved.style ?? (request.italic ? 'italic' : 'normal');
     const sha = sha256OfBytes(resolved.bytes);
@@ -858,6 +898,15 @@ export async function projectUddToScene(
           });
           return undefined;
         }
+        const usesSystemFont = resolved.asset.source === 'system-fallback';
+        if (usesSystemFont) {
+          degraded.push({
+            feature: 'font.bytes-missing',
+            strategy: 'system-font-fallback',
+            message: `Text node "${node.name}" has no embedded font bytes; using host font family "${resolved.asset.family}"`,
+            nodeId: node.id
+          });
+        }
         const text = node.text.runs.map((run) => run.text).join('');
         const style: StyleMap = { ...baseStyle };
         delete style.backgroundColor;
@@ -878,6 +927,13 @@ export async function projectUddToScene(
           style.textDecorationLine = textStyle.textDecoration;
         }
         if (shadow) style.textShadow = shadow;
+        if (usesSystemFont) {
+          // 编译器会把 `CG Font <id>` 别名置于字体栈首位；占位资产没有字节，
+          // 因此这里显式给出宿主字体族与通用后备，避免落到未定义的别名上。
+          const fallback = options.systemFontFallback ?? 'sans-serif';
+          const family = resolved.asset.family;
+          style.fontFamily = family === fallback ? fallback : `"${family}", ${fallback}`;
+        }
         const textNode: TextNode = {
           id: safeId(node.id),
           type: 'text',

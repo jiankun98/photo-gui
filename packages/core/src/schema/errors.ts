@@ -60,6 +60,20 @@ export function toErrorShape(error: unknown): CgErrorShape {
   if (error instanceof Error) {
     return { code: 'INTERNAL_ERROR', message: error.message, stage: 'unknown' };
   }
+  // 已经是 CgErrorShape 的普通对象（例如 Result.errors 里的元素）应原样返回，
+  // 否则会退化成 String(obj) === "[object Object]"，丢失 code/stage/message。
+  if (error && typeof error === 'object') {
+    const candidate = error as Partial<CgErrorShape>;
+    if (typeof candidate.code === 'string' && typeof candidate.message === 'string') {
+      return {
+        code: candidate.code,
+        message: candidate.message,
+        stage: typeof candidate.stage === 'string' ? candidate.stage : 'unknown',
+        ...(candidate.nodeId ? { nodeId: candidate.nodeId } : {}),
+        ...(candidate.path ? { path: candidate.path } : {})
+      };
+    }
+  }
   return { code: 'INTERNAL_ERROR', message: String(error), stage: 'unknown' };
 }
 

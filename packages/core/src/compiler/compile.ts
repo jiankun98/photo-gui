@@ -78,7 +78,15 @@ export function fontAliasOf(fontAssetId: string): string {
   return `CG Font ${fontAssetId}`;
 }
 
-/** Ensure the bound font alias leads the font stack so no system font is silently used. */
+/**
+ * Ensure the bound font alias leads the font stack so no system font is silently used.
+ *
+ * When the node's `style.fontFamily` already names a concrete family (e.g. a system-font
+ * fallback emitted by the UDD projector for a font with no bytes), the alias is still
+ * prepended: it has no `@font-face` rule, so the browser skips it and lands on the real
+ * family. Keeping the alias first preserves the "bound font wins" invariant for every
+ * other case.
+ */
 export function ensureFontAlias(fontFamily: string | undefined, fontAssetId: string): string {
   const alias = fontAliasOf(fontAssetId);
   if (!fontFamily || fontFamily.trim() === '') return `"${alias}"`;
@@ -300,7 +308,11 @@ export function compileScene(
   }
 
   const fonts = scene.assets?.fonts ?? [];
+  // 无字节的占位字体（`source: 'system-fallback'`）不生成 @font-face：
+  // 它的 path 没有对应资源，生成坏规则只会让浏览器多一次无效请求。
+  // 文字节点此时已在 style.fontFamily 中给出宿主字体族，由宿主解析。
   const fontFaces = fonts
+    .filter((font) => font.source !== 'system-fallback')
     .map(
       (font) =>
         `@font-face{font-family:'${fontAliasOf(font.id)}';src:url('${assetSrc(font.path)}');` +

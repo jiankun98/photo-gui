@@ -48,9 +48,15 @@ export function Toolbar(props: ToolbarProps) {
 
       <div className="toolbar-group">
         <button type="button" className="btn primary" onClick={() => inputRef.current?.click()}>
-          打开 .cgpkg
+          打开设计文件
         </button>
-        <input ref={inputRef} type="file" accept=".cgpkg" hidden onChange={handleChange} />
+        <input
+          ref={inputRef}
+          type="file"
+          accept=".cgpkg,.psd,.psb,.sketch,.json"
+          hidden
+          onChange={handleChange}
+        />
         {props.fileName ? (
           <span className="file-name" title={props.fileName}>
             {props.fileName}

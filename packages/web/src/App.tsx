@@ -4,6 +4,7 @@ import { blobUrl, downloadBytes, revokeUrls } from './lib/blob';
 import { buildTree, countNodes, findTreeItem, flattenTree } from './lib/model';
 import { attachSvgScans, frameDeltaToSvg } from './lib/svg-items';
 import { loadPackageFile, type LoadResult } from './lib/package';
+import { loadDesignFile, isDesignFileName, type DesignLoadResult } from './lib/design-import';
 import { renderSceneToPng } from './lib/render';
 import { applySession, exportEditedPackage } from './lib/export-package';
 import {
@@ -22,6 +23,7 @@ import { markItem, setItemAttribute, suggestItemId, translateItem } from './lib/
 import { setNodeColor, setNodeFrame, setNodeOpacity } from './lib/node-edit-ops';
 import { pickSvgElement, scanSvgElements, type SvgElementInfo } from '@canvas-gui/core/schema';
 import { DropZone, EmptyState } from './components/DropZone';
+import { DegradationPanel } from './components/DegradationPanel';
 import { ErrorView } from './components/ErrorView';
 import { Inspector } from './components/Inspector';
 import { LayerTree, type Selection } from './components/LayerTree';
@@ -35,7 +37,7 @@ const ZOOM_STEP = 1.25;
 const FIT_PADDING = 48;
 
 export function App() {
-  const [load, setLoad] = useState<LoadResult | null>(null);
+  const [load, setLoad] = useState<LoadResult | DesignLoadResult | null>(null);
   const [session, setSession] = useState<EditSession>(() => createSession());
   const [viewMode, setViewMode] = useState<ViewMode>('preview');
   const [selection, setSelection] = useState<Selection | null>(null);
@@ -59,6 +61,8 @@ export function App() {
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const baseContents = load?.ok ? load.contents : undefined;
+  /** 导入的设计格式结果（含降级报告）；`.cgpkg` 入口没有这些字段。 */
+  const designLoad = load && 'format' in load ? (load as DesignLoadResult) : null;
   const contents = useMemo(
     () => (baseContents ? applySession(baseContents, session) : undefined),
     [baseContents, session]
@@ -126,12 +130,18 @@ export function App() {
   }, [zoomMode, fitZoom]);
 
   const openFile = useCallback(async (file: File) => {
-    const result = await loadPackageFile(file);
+    // 设计格式（PSD/PSB、Sketch、Figma bridge JSON）走 UDD 导入；其余走 .cgpkg。
+    const isDesign = isDesignFileName(file.name);
+    const result: LoadResult | DesignLoadResult = isDesign
+      ? await loadDesignFile(file)
+      : await loadPackageFile(file);
     setLoad(result);
     setSession(createSession());
     setSelection(null);
     setZoomMode('fit');
-    setViewMode('preview');
+    // 导入的设计文件没有包内 preview.png（那是导出时渲染的旧图），
+    // 因此默认走「结构拆解」的实时渲染，避免用户看到 1×1 占位图。
+    setViewMode(isDesign ? 'breakdown' : 'preview');
     setPicking(false);
     setHover(null);
     setDrag(null);
@@ -475,6 +485,13 @@ export function App() {
         <div className="banner pick">
           点选模式：点击拆解视图中的背景元素，把它标记为可移动项。再次点击「点选补 id」退出。
         </div>
+      ) : null}
+      {designLoad ? (
+        <DegradationPanel
+          degraded={designLoad.degraded ?? []}
+          unsupported={designLoad.unsupported ?? []}
+          formatLabel={designLoad.format ? designLoad.format.toUpperCase() : null}
+        />
       ) : null}
 
       <div className="workspace">
