@@ -324,15 +324,21 @@ async function handleImport(payload) {
   const warnings = [];
   const imageMap = {};
   const images = payload.images || {};
+  let imageFailures = 0;
   for (const key of Object.keys(images)) {
     const record = images[key];
-    if (!record || !record.base64) continue;
+    if (!record || !record.base64) {
+      warnings.push('Image "' + key + '" has no base64 payload; its layer will render empty.');
+      imageFailures += 1;
+      continue;
+    }
     try {
       const bytes = base64ToBytes(record.base64);
       const image = figma.createImage(bytes);
       imageMap[key] = image.hash;
     } catch (error) {
       warnings.push('Image "' + key + '" failed: ' + error.message);
+      imageFailures += 1;
     }
   }
   const document = payload.document || {};
@@ -349,9 +355,14 @@ async function handleImport(payload) {
     if (node) created++;
   }
   figma.viewport.scrollAndZoomIntoView(parent.children);
+  const imageKeys = Object.keys(images).length;
+  const summary =
+    'Imported ' + created + ' top-level node(s).\n' +
+    'Images registered: ' + Object.keys(imageMap).length + '/' + imageKeys +
+    (imageFailures > 0 ? ' (' + imageFailures + ' failed)' : '') + '.';
   figma.ui.postMessage({
     type: 'status',
-    message: 'Imported ' + created + ' top-level node(s).' + (warnings.length ? '\nWarnings:\n' + warnings.join('\n') : '')
+    message: summary + (warnings.length ? '\nWarnings:\n' + warnings.join('\n') : '')
   });
 }
 

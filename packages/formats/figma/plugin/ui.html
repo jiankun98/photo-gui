@@ -4,28 +4,80 @@
     <meta charset="utf-8" />
     <style>
       body { font: 12px/1.5 Inter, sans-serif; margin: 12px; color: #222; }
-      textarea { width: 100%; height: 300px; box-sizing: border-box; font: 11px/1.4 ui-monospace, monospace; }
+      textarea { width: 100%; height: 160px; box-sizing: border-box; font: 11px/1.4 ui-monospace, monospace; }
       button { margin: 4px 4px 4px 0; padding: 6px 10px; cursor: pointer; }
-      pre { white-space: pre-wrap; word-break: break-word; background: #f5f5f5; padding: 8px; max-height: 120px; overflow: auto; }
-      h3 { margin: 8px 0 4px; font-size: 12px; }
+      pre { white-space: pre-wrap; word-break: break-word; background: #f5f5f5; padding: 8px; max-height: 140px; overflow: auto; }
+      h3 { margin: 10px 0 4px; font-size: 12px; }
+      .hint { color: #666; margin: 4px 0; }
+      .row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+      #fileName { color: #666; font-family: ui-monospace, monospace; }
+      .warn { color: #a8690b; }
     </style>
   </head>
   <body>
     <h3>1. Export current page to canvas-gui Figma bridge JSON</h3>
-    <button id="export">Export current page</button>
-    <button id="download">Download JSON</button>
+    <div class="row">
+      <button id="export">Export current page</button>
+      <button id="download">Download JSON</button>
+    </div>
+
     <h3>2. Import canvas-gui Figma bridge JSON into current page</h3>
-    <button id="import">Import JSON</button>
-    <p><textarea id="json" spellcheck="false" placeholder="Export JSON appears here; paste a .figma.json here to import."></textarea></p>
+    <div class="row">
+      <button id="choose">Choose .figma.json file…</button>
+      <input id="file" type="file" accept=".json,application/json" hidden />
+      <span id="fileName">(no file chosen)</span>
+    </div>
+    <p class="hint">
+      推荐用文件选择：内嵌图片的 bridge JSON 通常有数 MB，手动粘贴到下方文本框容易被截断，
+      导致图片图层丢失。
+    </p>
+    <div class="row">
+      <button id="import">Import</button>
+      <button id="importText">Import from textarea</button>
+    </div>
+    <p><textarea id="json" spellcheck="false" placeholder="导出结果会显示在这里；也可以直接粘贴 .figma.json 内容。"></textarea></p>
     <pre id="status">Ready.</pre>
+
     <script>
       const jsonArea = document.getElementById('json');
       const status = document.getElementById('status');
-      const setStatus = (value) => { status.textContent = typeof value === 'string' ? value : JSON.stringify(value, null, 2); };
+      const fileInput = document.getElementById('file');
+      const fileName = document.getElementById('fileName');
+      const setStatus = (value) => {
+        status.textContent = typeof value === 'string' ? value : JSON.stringify(value, null, 2);
+      };
+
+      // 已解析的 payload：文件选择优先，避免把数 MB 内容塞进 textarea。
+      let loadedPayload = null;
+      let loadedName = '';
+
+      function summarize(payload) {
+        const images = Object.keys((payload && payload.images) || {}).length;
+        const doc = (payload && payload.document) || {};
+        const canvases = doc.type === 'CANVAS' ? [doc] : (doc.children || []);
+        let nodes = 0;
+        const walk = (node) => {
+          nodes += 1;
+          for (const child of node.children || []) walk(child);
+        };
+        for (const canvas of canvases) for (const child of canvas.children || []) walk(child);
+        return { images, nodes };
+      }
+
+      function sendImport(payload, label) {
+        const info = summarize(payload);
+        parent.postMessage({ pluginMessage: { type: 'import', payload } }, '*');
+        setStatus(
+          'Importing ' + label + '…\n' +
+          'Payload: ' + info.nodes + ' node(s), ' + info.images + ' embedded image(s).'
+        );
+      }
+
       document.getElementById('export').onclick = () => {
         parent.postMessage({ pluginMessage: { type: 'export' } }, '*');
         setStatus('Exporting current page...');
       };
+
       document.getElementById('download').onclick = () => {
         if (!jsonArea.value) { setStatus('Nothing to download.'); return; }
         const blob = new Blob([jsonArea.value], { type: 'application/json' });
@@ -36,12 +88,56 @@
         a.click();
         setTimeout(() => URL.revokeObjectURL(url), 1000);
       };
-      document.getElementById('import').onclick = () => {
-        let payload;
-        try { payload = JSON.parse(jsonArea.value); } catch (error) { setStatus('Invalid JSON: ' + error.message); return; }
-        parent.postMessage({ pluginMessage: { type: 'import', payload } }, '*');
-        setStatus('Importing into current page...');
+
+      document.getElementById('choose').onclick = () => fileInput.click();
+
+      fileInput.onchange = async () => {
+        const file = fileInput.files && fileInput.files[0];
+        fileInput.value = '';
+        if (!file) return;
+        fileName.textContent = file.name + ' (' + (file.size / 1048576).toFixed(2) + ' MB)';
+        setStatus('Reading ' + file.name + '…');
+        try {
+          const text = await file.text();
+          const payload = JSON.parse(text);
+          loadedPayload = payload;
+          loadedName = file.name;
+          const info = summarize(payload);
+          // 文本框只放缩略，避免把大文件塞进 DOM。
+          jsonArea.value = '';
+          jsonArea.placeholder = '已加载 ' + file.name + '，点击 Import 导入。';
+          setStatus(
+            'Loaded ' + file.name + '\n' +
+            info.nodes + ' node(s), ' + info.images + ' embedded image(s).\n' +
+            '点击 Import 开始导入。'
+          );
+        } catch (error) {
+          loadedPayload = null;
+          loadedName = '';
+          fileName.textContent = '(read failed)';
+          setStatus('Invalid JSON in ' + file.name + ': ' + error.message);
+        }
       };
+
+      document.getElementById('import').onclick = () => {
+        if (!loadedPayload) {
+          setStatus('请先用 “Choose .figma.json file…” 选择文件，或把 JSON 粘贴到文本框后点 “Import from textarea”。');
+          return;
+        }
+        sendImport(loadedPayload, loadedName || 'selected file');
+      };
+
+      document.getElementById('importText').onclick = () => {
+        let payload;
+        try {
+          payload = JSON.parse(jsonArea.value);
+        } catch (error) {
+          setStatus('Invalid JSON: ' + error.message);
+          return;
+        }
+        sendImport(payload, 'textarea');
+      };
+
       window.onmessage = (event) => {
         const message = event.data.pluginMessage;
         if (!message) return;
