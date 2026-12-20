@@ -54,6 +54,8 @@ export interface ImportDesignOptions extends ImportOptions {
   store?: AssetStore;
   /** `.cgpkg` 导入用：把无法结构化的节点（SVG/Canvas/复杂 CSS）栅格化为 PNG 图层。 */
   rasterize?: SceneRasterizer;
+  /** 文字也栅格化：目标格式无法内嵌字体时，保证对方打开即正常显示（代价是文字不可再编辑）。 */
+  rasterizeText?: boolean;
 }
 
 export interface ImportDesignResult extends ImportResult {
@@ -75,6 +77,8 @@ export interface ConvertOptions {
   frameId?: string;
   /** `.cgpkg` 导入用栅格化钩子（见 ImportDesignOptions.rasterize）。 */
   rasterize?: SceneRasterizer;
+  /** 文字栅格化（见 ImportDesignOptions.rasterizeText）。 */
+  rasterizeText?: boolean;
 }
 
 export interface ConvertResult {
@@ -163,7 +167,8 @@ export async function importDesign(
       sha256: sha256OfBytes(bytes),
       byteLength: bytes.byteLength,
       store,
-      ...(options.rasterize ? { rasterize: options.rasterize } : {})
+      ...(options.rasterize ? { rasterize: options.rasterize } : {}),
+      ...(options.rasterizeText ? { rasterizeText: options.rasterizeText } : {})
     });
     if (!sceneImported.ok || !sceneImported.data) {
       return failResult<ImportDesignResult>(sceneImported.errors, sceneImported.warnings);
@@ -251,7 +256,8 @@ export async function convertDesign(bytes: Uint8Array, options: ConvertOptions):
     fileName: inputName,
     store,
     ...(options.limits ? { limits: options.limits } : {}),
-    ...(options.rasterize ? { rasterize: options.rasterize } : {})
+    ...(options.rasterize ? { rasterize: options.rasterize } : {}),
+    ...(options.rasterizeText ? { rasterizeText: options.rasterizeText } : {})
   });
   if (!imported.ok || !imported.data) {
     return failResult<ConvertResult>(imported.errors, imported.warnings);

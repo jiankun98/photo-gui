@@ -414,6 +414,7 @@ export function createProgram(io: CliIo = defaultIo): Command {
     .requiredOption('--input <file>', 'input .psd/.psb/.sketch/.figma.json/.cgpkg file')
     .option('--rasterize', 'rasterize SVG/Canvas/complex-CSS nodes when converting .cgpkg (requires Chromium)')
     .option('--execute-canvas-scripts', 'allow running .cgpkg Canvas node scripts while rasterizing (untrusted files: keep off)')
+    .option('--rasterize-text', 'rasterize text layers too, so the file displays correctly without installing fonts (text becomes non-editable)')
     .requiredOption('--to <format>', 'output format: psd | sketch | figma')
     .option('--output <file>', 'output file path (default: sibling with target extension)')
     .option('--report <file>', 'write JSON conversion report to a file')
@@ -467,7 +468,8 @@ export function createProgram(io: CliIo = defaultIo): Command {
           outputFileName: path.basename(output),
           ...(options.page ? { pageId: String(options.page) } : {}),
           ...(options.frame ? { frameId: String(options.frame) } : {}),
-          ...(rasterize ? { rasterize } : {})
+          ...(rasterize ? { rasterize } : {}),
+          ...(options.rasterizeText ? { rasterizeText: true } : {})
         });
         if (!result.ok || !result.data) {
           process.exitCode = fail(io, result.errors[0] ?? { code: 'CONVERT_FAILED', message: 'Conversion failed', stage: 'cli' });

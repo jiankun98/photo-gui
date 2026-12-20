@@ -30,6 +30,7 @@ import {
   type UddDegradationRecord,
   type UddDocument,
   type UddFill,
+  type UddFontAsset,
   type UddFrame,
   type UddImageAsset,
   type UddNode,
@@ -288,10 +289,34 @@ function effectsFromUdd(node: UddNode, ctx: ExportCtx): LayerEffectsInfo | undef
   };
 }
 
-function textStyleFromUdd(style: UddTextStyle | undefined): TextStyle {
+/**
+ * 文本层的字体引用。
+ *
+ * PSD 的 TySh FontSet 里存的是字体的 **PostScript 名**（真实 Photoshop 文件中 Arial
+ * 写的是 `ArialMT`，不是显示名 "Arial"），Photoshop 按它匹配本机字体。
+ * 因此这里优先写文档字体资产登记的 postScriptName，缺失时才退回 family。
+ *
+ * 只写显示名会导致"对方装了同一个字体却仍报缺字体"。
+ */
+function fontReferenceOf(
+  style: UddTextStyle | undefined,
+  fonts: readonly UddFontAsset[]
+): { name: string } | undefined {
+  const family = style?.fontFamily;
+  if (!family) return undefined;
+  const asset = fonts.find((font) => font.family === family || font.id === family);
+  const postScriptName = asset?.postScriptName;
+  return { name: postScriptName && postScriptName.trim() !== '' ? postScriptName : family };
+}
+
+function textStyleFromUdd(
+  style: UddTextStyle | undefined,
+  fonts: readonly UddFontAsset[] = []
+): TextStyle {
   const result: TextStyle = {};
   const color = parseColor(style?.color);
-  if (style?.fontFamily) result.font = { name: style.fontFamily };
+  const font = fontReferenceOf(style, fonts);
+  if (font) result.font = font;
   if (typeof style?.fontSize === 'number') result.fontSize = style.fontSize;
   if (color) {
     const fillColor: Color = { r: color.r, g: color.g, b: color.b };
@@ -951,11 +976,12 @@ async function convertNode(
   if (node.kind === 'text') {
     const runs = node.text.runs.length > 0 ? node.text.runs : [{ text: '' }];
     const text = runs.map((run) => run.text).join('');
-    const baseStyle = textStyleFromUdd(runs[0]?.style);
+    const docFonts = ctx.document.assets.fonts ?? [];
+    const baseStyle = textStyleFromUdd(runs[0]?.style, docFonts);
     const paragraphStyle = paragraphStyleFromUdd(runs[0]?.style);
     const differing = runs.some((run, index) => index > 0 && JSON.stringify(run.style) !== JSON.stringify(runs[0]?.style));
     const styleRuns = differing
-      ? runs.map((run) => ({ length: run.text.length, style: textStyleFromUdd(run.style) }))
+      ? runs.map((run) => ({ length: run.text.length, style: textStyleFromUdd(run.style, docFonts) }))
       : undefined;
     if (differing) {
       ctx.degraded.push({

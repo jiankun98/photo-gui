@@ -8,6 +8,8 @@ import {
   decodePngRgba,
   encodePngRgba,
   readFormatZip,
+  preferredFontFamily,
+  readFontNames,
   writeFormatZip,
   type Diagnostic
 } from '@canvas-gui/formats-shared';
@@ -1024,3 +1026,121 @@ describe('Sketch bitmap layer shape', () => {
     expect(bitmaps).toBe(1);
   });
 });
+
+describe('font name mapping', () => {
+  it('reads font name tables and writes PostScript names into PSD text layers', async () => {
+    // 回归：PSD 的 TySh FontSet 存的是 PostScript 名（真实 Photoshop 文件里 Arial 写作
+    // "ArialMT"）。早期导出器只写显示名，对方装了同一个字体仍被判定为"缺字体"。
+    const names = readFontNames(minimalTtf('TestFamily', 'TestFamily-Bold', 'Test Family Bold'));
+    expect(names?.family).toBe('TestFamily');
+    expect(names?.postScriptName).toBe('TestFamily-Bold');
+    expect(preferredFontFamily(names)).toBe('TestFamily');
+
+    const store = new MemoryAssetStore();
+    const doc = createUddDocument({
+      format: 'sketch',
+      fileName: 'font.sketch',
+      mime: 'application/vnd.sketch',
+      sha256: 'f'.repeat(64),
+      byteLength: 1,
+      importer: 'test',
+      importerVersion: '0.1.0'
+    });
+    doc.assets.fonts.push({
+      id: 'font-1',
+      family: 'TestFamily',
+      postScriptName: 'TestFamily-Bold',
+      weight: 700,
+      source: 'test'
+    });
+    doc.pages = [
+      {
+        id: 'page-1',
+        name: 'Page',
+        children: [
+          {
+            id: 'board',
+            kind: 'frame',
+            name: 'Board',
+            frame: { x: 0, y: 0, width: 200, height: 60 },
+            opacity: 1,
+            visible: true,
+            locked: false,
+            children: [
+              {
+                id: 'title',
+                kind: 'text',
+                name: 'Title',
+                frame: { x: 0, y: 0, width: 200, height: 40 },
+                opacity: 1,
+                visible: true,
+                locked: false,
+                text: { runs: [{ text: 'Hello', style: { fontFamily: 'TestFamily', fontSize: 20 } }] }
+              }
+            ]
+          }
+        ]
+      }
+    ];
+
+    const exported = await exportPsd(doc, { fileName: 'font.psd', assets: store });
+    expect(exported.ok).toBe(true);
+    const reimported = await importPsd(exported.data!.bytes, { fileName: 'font.psd' });
+    expect(reimported.ok).toBe(true);
+    const textNode = collectNodes(reimported.data!.document).find((node) => node.kind === 'text');
+    expect(textNode?.kind).toBe('text');
+    if (textNode?.kind === 'text') {
+      // 回读得到的是 PSD 里实际写入的字体引用。
+      expect(textNode.text.runs[0]?.style.fontFamily).toBe('TestFamily-Bold');
+    }
+  });
+});
+
+/** 构造只含 name 表的最小 TTF，用于验证名称解析。 */
+function minimalTtf(family: string, postScriptName: string, fullName: string): Uint8Array {
+  const records: Array<{ nameId: number; value: string }> = [
+    { nameId: 1, value: family },
+    { nameId: 4, value: fullName },
+    { nameId: 6, value: postScriptName }
+  ];
+  const encoded = records.map((record) => {
+    const bytes: number[] = [];
+    for (const char of record.value) {
+      const code = char.charCodeAt(0);
+      bytes.push((code >> 8) & 0xff, code & 0xff);
+    }
+    return { nameId: record.nameId, bytes };
+  });
+
+  const headerSize = 12 + 16;
+  const count = encoded.length;
+  const storageSize = encoded.reduce((sum, item) => sum + item.bytes.length, 0);
+  const out = new Uint8Array(headerSize + 6 + count * 12 + storageSize);
+  const view = new DataView(out.buffer);
+
+  view.setUint32(0, 0x00010000);
+  view.setUint16(4, 1); // table count
+  out.set([0x6e, 0x61, 0x6d, 0x65], 12); // 'name'
+  view.setUint32(20, headerSize);
+  view.setUint32(24, 6 + count * 12 + storageSize);
+
+  const nameTable = headerSize;
+  view.setUint16(nameTable, 0);
+  view.setUint16(nameTable + 2, count);
+  view.setUint16(nameTable + 4, 6 + count * 12);
+
+  let storageOffset = 0;
+  encoded.forEach((item, index) => {
+    const record = nameTable + 6 + index * 12;
+    view.setUint16(record, 3); // platform: Windows
+    view.setUint16(record + 2, 1); // encoding: Unicode BMP
+    view.setUint16(record + 4, 0x409); // language
+    view.setUint16(record + 6, item.nameId);
+    view.setUint16(record + 8, item.bytes.length);
+    view.setUint16(record + 10, storageOffset);
+    out.set(item.bytes, nameTable + 6 + count * 12 + storageOffset);
+    storageOffset += item.bytes.length;
+  });
+
+  return out;
+}

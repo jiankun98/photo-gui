@@ -15,6 +15,7 @@
 
 import { failResult, okResult, type CgErrorShape, type Result } from '@canvas-gui/core/schema';
 import { readPngSize, type PackageContents } from '@canvas-gui/core/package/browser';
+import { preferredFontFamily, readFontNames } from '@canvas-gui/formats-shared';
 import {
   MemoryAssetStore,
   createUddDocument,
@@ -54,6 +55,14 @@ export interface ImportSceneOptions {
    * 这样浏览器/Worker 等没有渲染后端的环境也不会假装转换成功。
    */
   rasterize?: SceneRasterizer;
+  /**
+   * 把文字节点栅格化为图片图层，而不是导出为可编辑文本层。
+   *
+   * PSD/Sketch 的文本层**无法内嵌字体**，接收方没装同名字体时文字会整体消失或被替换。
+   * 需要"对方打开即正常显示"时开启此项：文字以像素形式交付，版式与原文件一致，
+   * 代价是目标文件里不能再编辑文字。默认关闭（保留可编辑性）。
+   */
+  rasterizeText?: boolean;
 }
 
 export interface ImportSceneResult {
@@ -202,9 +211,21 @@ function textDecorationOf(value: unknown): 'none' | 'underline' | 'line-through'
 }
 
 /** `.cgpkg` 的 text 节点用 `fontAsset` 引用字体；UDD 需要真实族名。 */
-function fontFamilyOf(node: SceneNode, contents: PackageContents): { family?: string; weight?: number } {
+/**
+ * 解析文字节点引用的字体。
+ *
+ * `resolved` 是以字体文件 name 表为准的映射（见 importSceneToUdd 的字体登记）：
+ * 文本层必须引用真实族名，否则下游按名字匹配字体时会失配。
+ */
+function fontFamilyOf(
+  node: SceneNode,
+  contents: PackageContents,
+  resolved?: Map<string, { family: string; weight?: number }>
+): { family?: string; weight?: number } {
   const fontAssetId = (node as { fontAsset?: string }).fontAsset;
   if (!fontAssetId) return {};
+  const mapped = resolved?.get(fontAssetId);
+  if (mapped) return { family: mapped.family, weight: mapped.weight };
   const asset = (contents.scene.assets?.fonts ?? []).find((font) => font.id === fontAssetId);
   if (!asset) return {};
   return { family: asset.family, weight: asset.weight };
@@ -227,12 +248,32 @@ export async function importSceneToUdd(
   const warnings: CgErrorShape[] = [];
   const imageAssets = new Map<string, UddImageAsset>();
   const fontAssets = new Map<string, UddFontAsset>();
+  /** 字体 id → 真实族名，供文本层引用。 */
+  const resolvedFontNames = new Map<string, { family: string; weight?: number }>();
 
-  // 字体：只登记族名，PSD 文本层无法内嵌字体字节，Photoshop 需安装同名字体。
+  // 字体：登记真实族名与 PostScript 名。
+  //
+  // 上游（子集化 API）常把包内 family 改成哈希串，或与字体内部名不一致。
+  // 设计工具靠 PostScript 名匹配字体，若文档沿用包内登记名，对方即使装了同一个
+  // 字体文件也会被判定为"缺字体"。这里以字体文件的 name 表为准，不改写字体字节。
   for (const font of scene.assets?.fonts ?? []) {
+    const bytes = contents.files.get(font.path);
+    const names = bytes ? readFontNames(bytes) : undefined;
+    const realFamily = preferredFontFamily(names);
+    const postScriptName = names?.postScriptName;
+    if (names && (realFamily !== font.family || postScriptName)) {
+      degraded.push({
+        feature: 'font.name-mapping',
+        strategy: 'use-font-name-table',
+        message: `Font "${font.id}" was declared as "${font.family}"; the font file registers as "${realFamily ?? font.family}"${postScriptName ? ` (PostScript "${postScriptName}")` : ''}`,
+        nodeId: font.id
+      });
+    }
+    resolvedFontNames.set(font.id, { family: realFamily ?? font.family, weight: font.weight });
     fontAssets.set(font.id, {
       id: font.id,
-      family: font.family,
+      family: realFamily ?? font.family,
+      ...(postScriptName ? { postScriptName } : {}),
       weight: font.weight,
       style: font.style === 'italic' ? 'italic' : 'normal',
       mime: font.mime,
@@ -342,8 +383,12 @@ export async function importSceneToUdd(
     }
 
     if (node.type === 'text') {
+      if (options.rasterizeText && options.rasterize) {
+        // 文字以像素交付：不需要对方安装字体，代价是目标文件里不可再编辑。
+        return registerRaster(node, frame, 'text-font-not-embedded');
+      }
       const style = (node.style ?? {}) as StyleMap;
-      const font = fontFamilyOf(node, contents);
+      const font = fontFamilyOf(node, contents, resolvedFontNames);
       const text = typeof (node as { text?: unknown }).text === 'string' ? (node as { text: string }).text : '';
       const runStyle = {
         ...(font.family ? { fontFamily: font.family } : {}),
