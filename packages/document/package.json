@@ -1,0 +1,20 @@
+{
+  "name": "@canvas-gui/document",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "UDD (unified design document) model, validation, migration, asset store and Scene projection.",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": ["dist"],
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc -b --pretty false"
+  },
+  "dependencies": {
+    "@canvas-gui/core": "workspace:*"
+  }
+}

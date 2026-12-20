@@ -13,6 +13,12 @@ export default defineConfig({
       { find: /^@canvas-gui\/core\/package\/browser$/, replacement: r("packages/core/src/package/browser.ts") },
       { find: /^@canvas-gui\/core\/package$/, replacement: r("packages/core/src/package/index.ts") },
       { find: /^@canvas-gui\/widget$/, replacement: r("packages/widget/src/index.ts") },
+      { find: /^@canvas-gui\/document$/, replacement: r("packages/document/src/index.ts") },
+      { find: /^@canvas-gui\/formats-shared$/, replacement: r("packages/formats/shared/src/index.ts") },
+      { find: /^@canvas-gui\/formats-sketch$/, replacement: r("packages/formats/sketch/src/index.ts") },
+      { find: /^@canvas-gui\/formats-psd$/, replacement: r("packages/formats/psd/src/index.ts") },
+      { find: /^@canvas-gui\/formats-figma$/, replacement: r("packages/formats/figma/src/index.ts") },
+      { find: /^@canvas-gui\/formats-convert$/, replacement: r("packages/formats/convert/src/index.ts") },
       { find: /^@canvas-gui\/agent\/sdk$/, replacement: r("packages/agent/src/sdk/index.ts") },
       { find: /^@canvas-gui\/agent\/cli$/, replacement: r("packages/agent/src/cli/index.ts") },
       { find: /^@canvas-gui\/agent\/mcp$/, replacement: r("packages/agent/src/mcp/index.ts") }

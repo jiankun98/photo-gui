@@ -1,0 +1,825 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { describe, expect, it } from 'vitest';
+import { writePsd, type Layer, type Psd } from 'ag-psd';
+import { MemoryAssetStore, createUddDocument, projectUddToScene, validateUddDocument } from '@canvas-gui/document';
+import {
+  decodePngRgba,
+  encodePngRgba,
+  writeFormatZip,
+  type Diagnostic
+} from '@canvas-gui/formats-shared';
+import { detectSketch, importSketch, exportSketch } from '@canvas-gui/formats-sketch';
+import { detectPsd, importPsd, exportPsd } from '@canvas-gui/formats-psd';
+import { convertDesign, detectDesignFormat } from '@canvas-gui/formats-convert';
+import { createProgram } from '@canvas-gui/agent/cli';
+
+function rgbaPixels(
+  width: number,
+  height: number,
+  rgba: [number, number, number, number]
+): { width: number; height: number; data: Uint8ClampedArray } {
+  const data = new Uint8ClampedArray(width * height * 4);
+  for (let i = 0; i < data.length; i += 4) data.set(rgba, i);
+  return { width, height, data };
+}
+
+function psdFixture(): Uint8Array {
+  const shape: Layer = {
+    name: 'Card',
+    top: 16,
+    left: 16,
+    right: 136,
+    bottom: 76,
+    opacity: 1,
+    blendMode: 'normal',
+    imageData: rgbaPixels(120, 60, [60, 120, 210, 255]),
+    vectorFill: {
+      name: 'Card Fill',
+      type: 'solid',
+      colorStops: [{ color: { r: 60, g: 120, b: 210 }, location: 0, midpoint: 0.5 }],
+      opacityStops: [{ opacity: 1, location: 0, midpoint: 0.5 }],
+      smoothness: 1
+    },
+    vectorStroke: {
+      strokeEnabled: true,
+      lineWidth: { units: 'Pixels', value: 2 },
+      lineAlignment: 'inside',
+      content: { type: 'color', color: { r: 20, g: 20, b: 20 } }
+    }
+  };
+  const title: Layer = {
+    name: 'Title',
+    top: 88,
+    left: 16,
+    right: 180,
+    bottom: 120,
+    opacity: 1,
+    blendMode: 'normal',
+    text: {
+      text: 'Hello Convert',
+      transform: [1, 0, 0, 1, 16, 88],
+      style: {
+        font: { name: 'Arial-BoldMT' },
+        fontSize: 22,
+        fillColor: { r: 25, g: 25, b: 25 }
+      },
+      paragraphStyle: { justification: 'left' }
+    }
+  };
+  const photo: Layer = {
+    name: 'Photo',
+    top: 16,
+    left: 150,
+    right: 184,
+    bottom: 50,
+    opacity: 1,
+    blendMode: 'normal',
+    imageData: rgbaPixels(34, 34, [220, 90, 40, 255])
+  };
+  const psd: Psd = {
+    width: 200,
+    height: 130,
+    channels: 4,
+    bitsPerChannel: 8,
+    colorMode: 3,
+    children: [
+      {
+        name: 'Header',
+        top: 16,
+        left: 16,
+        right: 184,
+        bottom: 120,
+        opacity: 1,
+        blendMode: 'normal',
+        children: [shape, title]
+      },
+      photo
+    ]
+  };
+  const out = writePsd(psd, { generateThumbnail: false });
+  return out instanceof Uint8Array ? out : new Uint8Array(out);
+}
+
+function sketchFixture(): Uint8Array {
+  const png = encodePngRgba(2, 2, new Uint8Array([
+    255, 0, 0, 255, 0, 255, 0, 255,
+    0, 0, 255, 255, 255, 255, 255, 255
+  ]))!;
+  const encoder = new TextEncoder();
+  const document = {
+    _class: 'document',
+    do_objectID: 'doc-1',
+    pages: [{ _class: 'MSJSONFileReference', _ref: 'pages/page-1' }]
+  };
+  const page = {
+    _class: 'page',
+    do_objectID: 'page-1',
+    name: 'Conversion',
+    frame: { _class: 'rect', x: 0, y: 0, width: 200, height: 130 },
+    layers: [
+      {
+        _class: 'artboard',
+        do_objectID: 'board-1',
+        name: 'Board',
+        frame: { _class: 'rect', x: 0, y: 0, width: 200, height: 130 },
+        hasBackgroundColor: true,
+        backgroundColor: { _class: 'color', red: 0.95, green: 0.93, blue: 0.88, alpha: 1 },
+        layers: [
+          {
+            _class: 'rectangle',
+            do_objectID: 'rect-1',
+            name: 'Panel',
+            frame: { _class: 'rect', x: 12, y: 12, width: 176, height: 50 },
+            fixedRadius: 10,
+            style: {
+              fills: [
+                { _class: 'fill', isEnabled: true, fillType: 0, color: { _class: 'color', red: 0.1, green: 0.5, blue: 0.3, alpha: 1 } }
+              ],
+              borders: [
+                { _class: 'border', isEnabled: true, position: 1, thickness: 2, color: { _class: 'color', red: 0.1, green: 0.1, blue: 0.1, alpha: 1 } }
+              ]
+            }
+          },
+          {
+            _class: 'text',
+            do_objectID: 'text-1',
+            name: 'Heading',
+            frame: { _class: 'rect', x: 20, y: 70, width: 160, height: 30 },
+            attributedString: {
+              string: 'Sketch Convert',
+              attributes: [
+                {
+                  location: 0,
+                  length: 13,
+                  attributes: {
+                    MSAttributedStringFontAttribute: { _class: 'fontDescriptor', attributes: { name: 'Inter-Bold', size: 20 } },
+                    MSAttributedStringColorAttribute: { _class: 'color', red: 0.1, green: 0.1, blue: 0.1, alpha: 1 }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            _class: 'bitmap',
+            do_objectID: 'bitmap-1',
+            name: 'Avatar',
+            frame: { _class: 'rect', x: 150, y: 70, width: 32, height: 32 },
+            image: { _class: 'MSJSONFileReference', _ref_class: 'MSImageData', _ref: 'images/avatar.png' }
+          }
+        ]
+      }
+    ]
+  };
+  return writeFormatZip(
+    new Map<string, Uint8Array>([
+      ['document.json', encoder.encode(JSON.stringify(document))],
+      ['meta.json', encoder.encode(JSON.stringify({ appVersion: '101' }))],
+      ['pages/page-1.json', encoder.encode(JSON.stringify(page))],
+      ['images/avatar.png', png]
+    ])
+  );
+}
+
+function kindsOf(document: ReturnType<typeof validateUddDocument>['data']): string[] {
+  const out: string[] = [];
+  const walk = (node: { kind: string; children?: unknown[] }): void => {
+    out.push(node.kind);
+    for (const child of (node.children ?? []) as { kind: string; children?: unknown[] }[]) walk(child);
+  };
+  if (!document) return out;
+  for (const page of document.pages) {
+    for (const node of page.children) walk(node as unknown as { kind: string; children?: unknown[] });
+  }
+  return out;
+}
+
+function collectText(document: ReturnType<typeof validateUddDocument>['data']): string[] {
+  const out: string[] = [];
+  const walk = (node: Record<string, unknown>): void => {
+    if (node.kind === 'text' && node.text && typeof node.text === 'object') {
+      const runs = (node.text as { runs?: { text: string }[] }).runs ?? [];
+      out.push(runs.map((run) => run.text).join(''));
+    }
+    for (const child of (node.children ?? []) as Record<string, unknown>[]) walk(child);
+  };
+  if (!document) return out;
+  for (const page of document.pages) {
+    for (const node of page.children) walk(node as unknown as Record<string, unknown>);
+  }
+  return out;
+}
+
+function warningCodes(warnings: Diagnostic[]): string[] {
+  return warnings.map((warning) => warning.code);
+}
+
+function collectNodes(document: ReturnType<typeof validateUddDocument>['data']): Record<string, unknown>[] {
+  const out: Record<string, unknown>[] = [];
+  const walk = (node: Record<string, unknown>): void => {
+    out.push(node);
+    for (const child of (node.children ?? []) as Record<string, unknown>[]) walk(child);
+  };
+  for (const page of document?.pages ?? []) {
+    for (const node of page.children) walk(node as unknown as Record<string, unknown>);
+  }
+  return out;
+}
+
+describe('format conversion via UDD', () => {
+  it('decodes PNG output produced by the shared encoder', () => {
+    const rgba = new Uint8Array([255, 10, 20, 255, 0, 128, 255, 200, 9, 8, 7, 6, 4, 3, 2, 1]);
+    const png = encodePngRgba(2, 2, rgba)!;
+    const decoded = decodePngRgba(png)!;
+    expect(decoded.width).toBe(2);
+    expect(decoded.height).toBe(2);
+    expect(Array.from(decoded.data)).toEqual(Array.from(rgba));
+  });
+
+  it('converts PSD -> Sketch and keeps text, shape and image re-importable', async () => {
+    const input = psdFixture();
+    expect(await detectDesignFormat(input)).toBe('psd');
+    expect(await detectPsd(input)).toBe(true);
+
+    const converted = await convertDesign(input, { to: 'sketch', fileName: 'sample.psd' });
+    expect(converted.ok).toBe(true);
+    const result = converted.data!;
+    expect(result.from).toBe('psd');
+    expect(result.to).toBe('sketch');
+    expect(result.fileName).toBe('sample.sketch');
+    expect(result.mime).toBe('application/vnd.sketch');
+    expect(result.bytes[0]).toBe(0x50);
+    expect(result.bytes[1]).toBe(0x4b);
+    expect(Array.isArray(result.warnings)).toBe(true);
+
+    // Re-import converted Sketch bytes through the Sketch adapter.
+    expect(await detectSketch(result.bytes)).toBe(true);
+    const reimported = await importSketch(result.bytes, { fileName: 'sample.sketch' });
+    expect(reimported.ok).toBe(true);
+    const document = reimported.data!.document;
+    expect(validateUddDocument(document).ok).toBe(true);
+    const kinds = kindsOf(document);
+    expect(kinds).toContain('frame');
+    expect(kinds).toContain('shape');
+    expect(kinds).toContain('text');
+    expect(kinds).toContain('image');
+    expect(collectText(document)).toEqual(['Hello Convert']);
+    expect(reimported.data!.document.assets.images.length).toBeGreaterThan(0);
+    const stored = await reimported.data!.assets.get(
+      reimported.data!.document.assets.images[0]!.sha256
+    );
+    expect(stored?.bytes[0]).toBe(0x89);
+    expect(result.document.pages[0]?.children[0]?.kind).toBe('frame');
+    expect(result.degraded.length).toBeGreaterThan(0);
+
+    const projected = await projectUddToScene(document, {
+      assets: reimported.data!.assets,
+      defaultFont: { family: 'Arial', bytes: new Uint8Array([1, 2, 3]), weight: 400 }
+    });
+    expect(projected.ok).toBe(true);
+  });
+
+  it('converts Sketch -> PSD and keeps text, shape and image re-importable', async () => {
+    const input = sketchFixture();
+    expect(await detectDesignFormat(input)).toBe('sketch');
+    expect(await detectSketch(input)).toBe(true);
+
+    const converted = await convertDesign(input, { to: 'psd', fileName: 'sample.sketch' });
+    expect(converted.ok).toBe(true);
+    const result = converted.data!;
+    expect(result.from).toBe('sketch');
+    expect(result.to).toBe('psd');
+    expect(result.fileName).toBe('sample.psd');
+    expect(result.bytes[0]).toBe(0x38);
+    expect(result.bytes[1]).toBe(0x42);
+    expect(result.bytes[2]).toBe(0x50);
+    expect(result.bytes[3]).toBe(0x53);
+
+    expect(await detectPsd(result.bytes)).toBe(true);
+    const reimported = await importPsd(result.bytes, { fileName: 'sample.psd' });
+    expect(reimported.ok).toBe(true);
+    const document = reimported.data!.document;
+    expect(validateUddDocument(document).ok).toBe(true);
+    const kinds = kindsOf(document);
+    expect(kinds).toContain('frame');
+    expect(kinds).toContain('shape');
+    expect(kinds).toContain('text');
+    expect(kinds).toContain('image');
+    expect(collectText(document)).toEqual(['Sketch Convert']);
+    expect(reimported.data!.document.assets.images.length).toBeGreaterThan(0);
+    const imageNode = collectNodes(document).find((node) => node.kind === 'image');
+    expect(imageNode?.frame).toMatchObject({ x: 150, y: 70, width: 32, height: 32 });
+
+    const projected = await projectUddToScene(document, {
+      assets: reimported.data!.assets,
+      defaultFont: { family: 'Inter', bytes: new Uint8Array([1, 2, 3]), weight: 400 }
+    });
+    expect(projected.ok).toBe(true);
+    expect(result.warnings).toEqual(expect.any(Array));
+    expect(result.degraded.length).toBeGreaterThan(0);
+  });
+
+  it('chains PSD -> Sketch -> PSD deterministically', async () => {
+    const toSketch = await convertDesign(psdFixture(), { to: 'sketch', fileName: 'chain.psd' });
+    expect(toSketch.ok).toBe(true);
+    const toPsd = await convertDesign(toSketch.data!.bytes, {
+      from: 'sketch',
+      to: 'psd',
+      fileName: 'chain.sketch'
+    });
+    expect(toPsd.ok).toBe(true);
+    const again = await convertDesign(psdFixture(), { to: 'sketch', fileName: 'chain.psd' });
+    expect(toSketch.data!.bytes).toEqual(again.data!.bytes);
+    const secondPsd = await convertDesign(again.data!.bytes, {
+      from: 'sketch',
+      to: 'psd',
+      fileName: 'chain.sketch'
+    });
+    expect(toPsd.data!.bytes).toEqual(secondPsd.data!.bytes);
+  });
+
+  it('preserves vector paths through Sketch and PSD export/re-import', async () => {
+    const doc = createUddDocument({
+      format: 'sketch',
+      fileName: 'vector.sketch',
+      mime: 'application/vnd.sketch',
+      sha256: 'b'.repeat(64),
+      byteLength: 1,
+      importer: 'test',
+      importerVersion: '0.1.0'
+    });
+    doc.pages = [
+      {
+        id: 'page-1',
+        name: 'Page',
+        children: [
+          {
+            id: 'board',
+            kind: 'frame',
+            name: 'Board',
+            frame: { x: 0, y: 0, width: 100, height: 80 },
+            opacity: 1,
+            visible: true,
+            locked: false,
+            fills: [{ type: 'solid', color: '#ffffff' }],
+            clipsContent: true,
+            children: [
+              {
+                id: 'triangle',
+                kind: 'vector',
+                name: 'Triangle',
+                frame: { x: 10, y: 10, width: 50, height: 40 },
+                opacity: 1,
+                visible: true,
+                locked: false,
+                vector: { paths: [{ d: 'M 0 40 L 25 0 L 50 40 Z' }] },
+                fills: [{ type: 'solid', color: '#ff8800' }],
+                strokes: [{ color: '#222222', width: 2, position: 'inside' }]
+              }
+            ]
+          }
+        ]
+      }
+    ];
+
+    const findVector = (document: ReturnType<typeof validateUddDocument>['data']) => {
+      const walk = (node: Record<string, unknown>): Record<string, unknown> | undefined => {
+        if (node.kind === 'vector') return node;
+        for (const child of (node.children ?? []) as Record<string, unknown>[]) {
+          const found = walk(child);
+          if (found) return found;
+        }
+        return undefined;
+      };
+      for (const page of document?.pages ?? []) {
+        for (const node of page.children) {
+          const found = walk(node as unknown as Record<string, unknown>);
+          if (found) return found;
+        }
+      }
+      return undefined;
+    };
+
+    const sketch = await exportSketch(doc, { fileName: 'vector.sketch' });
+    expect(sketch.ok).toBe(true);
+    const sketchImport = await importSketch(sketch.data!.bytes, { fileName: 'vector.sketch' });
+    expect(sketchImport.ok).toBe(true);
+    const sketchVector = findVector(sketchImport.data!.document);
+    expect(sketchVector).toBeDefined();
+    expect((sketchVector!.vector as { paths: { d: string }[] }).paths[0]!.d).toContain('M');
+
+    const psd = await exportPsd(doc, { fileName: 'vector.psd' });
+    expect(psd.ok).toBe(true);
+    const psdImport = await importPsd(psd.data!.bytes, { fileName: 'vector.psd' });
+    expect(psdImport.ok).toBe(true);
+    const psdVector = findVector(psdImport.data!.document);
+    expect(psdVector).toBeDefined();
+    const paths = (psdVector!.vector as { paths: { d: string }[] }).paths;
+    expect(paths.length).toBeGreaterThan(0);
+    expect(paths[0]!.d).toContain('M');
+    expect(psdImport.data!.degraded.some((item) => item.feature === 'vector.raster-preview')).toBe(false);
+  });
+
+  it('preserves gradients, ellipse vectors, container fills and PSB output through PSD export', async () => {
+    const doc = createUddDocument({
+      format: 'sketch',
+      fileName: 'rich.sketch',
+      mime: 'application/vnd.sketch',
+      sha256: 'c'.repeat(64),
+      byteLength: 1,
+      importer: 'test',
+      importerVersion: '0.1.0'
+    });
+    doc.pages = [
+      {
+        id: 'page-rich',
+        name: 'Page',
+        children: [
+          {
+            id: 'board-rich',
+            kind: 'frame',
+            name: 'Board',
+            frame: { x: 0, y: 0, width: 120, height: 90 },
+            opacity: 1,
+            visible: true,
+            locked: false,
+            fills: [
+              {
+                type: 'gradient',
+                gradientType: 'linear',
+                from: { x: 0, y: 0 },
+                to: { x: 1, y: 1 },
+                stops: [
+                  { position: 0, color: '#ffcc00' },
+                  { position: 1, color: '#ff3366' }
+                ]
+              }
+            ],
+            clipsContent: true,
+            children: [
+              {
+                id: 'ellipse-1',
+                kind: 'shape',
+                name: 'Ellipse',
+                frame: { x: 10, y: 10, width: 40, height: 30 },
+                opacity: 1,
+                visible: true,
+                locked: false,
+                shape: { type: 'ellipse' },
+                fills: [{ type: 'solid', color: '#3366ff' }],
+                strokes: [{ color: '#111111', width: 2, position: 'inside' }]
+              },
+              {
+                id: 'gradient-card',
+                kind: 'shape',
+                name: 'Gradient Card',
+                frame: { x: 60, y: 10, width: 50, height: 30 },
+                opacity: 1,
+                visible: true,
+                locked: false,
+                shape: { type: 'rectangle' },
+                fills: [
+                  {
+                    type: 'gradient',
+                    gradientType: 'linear',
+                    stops: [
+                      { position: 0, color: '#00ff88' },
+                      { position: 1, color: '#0044ff' }
+                    ]
+                  }
+                ]
+              },
+              {
+                id: 'inner-group',
+                kind: 'group',
+                name: 'Inner',
+                frame: { x: 10, y: 50, width: 100, height: 30 },
+                opacity: 0.8,
+                visible: true,
+                locked: false,
+                fills: [{ type: 'solid', color: '#224466' }],
+                children: [
+                  {
+                    id: 'inner-rect',
+                    kind: 'shape',
+                    name: 'Inner Rect',
+                    frame: { x: 20, y: 55, width: 30, height: 20 },
+                    opacity: 1,
+                    visible: true,
+                    locked: false,
+                    shape: { type: 'rectangle' },
+                    fills: [{ type: 'solid', color: '#ffffff' }]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ];
+
+    const exportedPsd = await exportPsd(doc, { fileName: 'rich.psb' });
+    expect(exportedPsd.ok).toBe(true);
+    const importedPsd = await importPsd(exportedPsd.data!.bytes, { fileName: 'rich.psb' });
+    expect(importedPsd.ok).toBe(true);
+    const reimported = importedPsd.data!.document;
+    expect(validateUddDocument(reimported).ok).toBe(true);
+    const kinds = kindsOf(reimported);
+    expect(kinds).toContain('vector');
+    expect(kinds).toContain('shape');
+    expect(kinds).toContain('group');
+    const collect = (nodes: unknown[], out: Record<string, unknown>[] = []): Record<string, unknown>[] => {
+      for (const raw of nodes) {
+        const node = raw as Record<string, unknown>;
+        out.push(node);
+        const children = node.children as Record<string, unknown>[] | undefined;
+        if (children) collect(children, out);
+      }
+      return out;
+    };
+    const allNodes = collect(
+      reimported.pages.flatMap((page) => page.children as unknown[])
+    );
+    const gradients = allNodes.filter((node) =>
+      Array.isArray(node.fills) && (node.fills as { type?: string }[]).some((fill) => fill.type === 'gradient')
+    );
+    expect(gradients.length).toBeGreaterThan(0);
+    const vectorNode = allNodes.find((node) => node.kind === 'vector');
+    expect(vectorNode).toBeDefined();
+    expect((vectorNode!.vector as { paths: { d: string }[] }).paths[0]!.d).toContain('C');
+    const groupNode = allNodes.find((node) => node.kind === 'group');
+    expect(groupNode).toBeDefined();
+    expect((groupNode!.children as unknown[]).length).toBeGreaterThanOrEqual(2);
+
+    // Convert the rich UDD to Sketch too, and re-import it.
+    const exportedSketch = await exportSketch(doc, { fileName: 'rich.sketch' });
+    expect(exportedSketch.ok).toBe(true);
+    const importedSketch = await importSketch(exportedSketch.data!.bytes, { fileName: 'rich.sketch' });
+    expect(importedSketch.ok).toBe(true);
+    const sketchKinds = kindsOf(importedSketch.data!.document);
+    expect(sketchKinds).toContain('shape');
+    expect(sketchKinds).toContain('group');
+    const sketchNodes = collect(importedSketch.data!.document.pages.flatMap((page) => page.children as unknown[]));
+    expect(sketchNodes.some((node) => node.kind === 'shape' && (node.shape as { type?: string })?.type === 'ellipse')).toBe(true);
+  });
+
+  it('preserves blend modes, reports masks, and expands component instances for PSD export', async () => {
+    const doc = createUddDocument({
+      format: 'sketch',
+      fileName: 'component.sketch',
+      mime: 'application/vnd.sketch',
+      sha256: 'e'.repeat(64),
+      byteLength: 1,
+      importer: 'test',
+      importerVersion: '0.1.0'
+    });
+    doc.pages = [
+      {
+        id: 'page-comp',
+        name: 'Page',
+        children: [
+          {
+            id: 'board-comp',
+            kind: 'frame',
+            name: 'Board',
+            frame: { x: 0, y: 0, width: 160, height: 100 },
+            opacity: 1,
+            visible: true,
+            locked: false,
+            fills: [{ type: 'solid', color: '#ffffff' }],
+            clipsContent: true,
+            children: [
+              {
+                id: 'component-master',
+                kind: 'component',
+                name: 'Button',
+                frame: { x: 10, y: 10, width: 40, height: 20 },
+                opacity: 1,
+                visible: true,
+                locked: false,
+                component: { symbolId: 'symbol-button', componentId: 'comp-button' },
+                fills: [{ type: 'solid', color: '#2266cc' }],
+                children: [
+                  {
+                    id: 'component-label',
+                    kind: 'shape',
+                    name: 'Label',
+                    frame: { x: 14, y: 14, width: 20, height: 8 },
+                    opacity: 1,
+                    visible: true,
+                    locked: false,
+                    shape: { type: 'rectangle' },
+                    fills: [{ type: 'solid', color: '#ffffff' }]
+                  }
+                ]
+              },
+              {
+                id: 'component-instance',
+                kind: 'instance',
+                name: 'Button Copy',
+                frame: { x: 80, y: 20, width: 40, height: 20 },
+                opacity: 1,
+                visible: true,
+                locked: false,
+                instance: { symbolId: 'symbol-button', componentId: 'comp-button' }
+              },
+              {
+                id: 'masked-shape',
+                kind: 'shape',
+                name: 'Masked Shape',
+                frame: { x: 10, y: 50, width: 40, height: 20 },
+                opacity: 1,
+                visible: true,
+                locked: false,
+                masks: [{ type: 'alpha', enabled: true }],
+                blendMode: 'multiply',
+                shape: { type: 'rectangle' },
+                fills: [{ type: 'solid', color: '#dd8844' }]
+              }
+            ]
+          }
+        ]
+      }
+    ];
+
+    const psd = await exportPsd(doc, { fileName: 'component.psd' });
+    expect(psd.ok).toBe(true);
+    expect(psd.data!.degraded.some((item) => item.feature === 'mask.layer' && item.strategy === 'drop')).toBe(true);
+    const psdImported = await importPsd(psd.data!.bytes, { fileName: 'component.psd' });
+    expect(psdImported.ok).toBe(true);
+    const nodes = collectNodes(psdImported.data!.document);
+    expect(nodes.some((node) => node.name === 'Button Copy' && node.kind === 'group')).toBe(true);
+    const masked = nodes.find((node) => node.name === 'Masked Shape');
+    expect(masked?.blendMode).toBe('multiply');
+
+    const sketch = await exportSketch(doc, { fileName: 'component.sketch' });
+    expect(sketch.ok).toBe(true);
+    expect(sketch.data!.degraded.some((item) => item.feature === 'mask.layer')).toBe(true);
+    const sketchImported = await importSketch(sketch.data!.bytes, { fileName: 'component.sketch' });
+    expect(sketchImported.ok).toBe(true);
+    const sketchNodes = collectNodes(sketchImported.data!.document);
+    const sketchMasked = sketchNodes.find((node) => node.name === 'Masked Shape');
+    expect(sketchMasked?.blendMode).toBe('multiply');
+    expect(sketchNodes.some((node) => node.kind === 'instance')).toBe(true);
+  });
+
+  it('roundtrips image fills through Sketch and reports PSD image-fill degradation', async () => {
+    const store = new MemoryAssetStore();
+    const png = encodePngRgba(2, 2, new Uint8Array([
+      12, 34, 56, 255, 78, 90, 12, 255,
+      34, 56, 78, 255, 90, 12, 34, 255
+    ]))!;
+    const stored = await store.put(png, 'image/png');
+    const doc = createUddDocument({
+      format: 'sketch',
+      fileName: 'fill.sketch',
+      mime: 'application/vnd.sketch',
+      sha256: 'd'.repeat(64),
+      byteLength: 1,
+      importer: 'test',
+      importerVersion: '0.1.0'
+    });
+    doc.assets.images.push({
+      id: 'pattern',
+      name: 'pattern.png',
+      mime: 'image/png',
+      sha256: stored.sha256,
+      byteLength: stored.byteLength,
+      width: 2,
+      height: 2
+    });
+    doc.pages = [
+      {
+        id: 'page-fill',
+        name: 'Page',
+        children: [
+          {
+            id: 'board-fill',
+            kind: 'frame',
+            name: 'Board',
+            frame: { x: 0, y: 0, width: 60, height: 40 },
+            opacity: 1,
+            visible: true,
+            locked: false,
+            fills: [{ type: 'solid', color: '#ffffff' }],
+            clipsContent: true,
+            children: [
+              {
+                id: 'pattern-rect',
+                kind: 'shape',
+                name: 'Pattern',
+                frame: { x: 5, y: 5, width: 40, height: 30 },
+                opacity: 1,
+                visible: true,
+                locked: false,
+                shape: { type: 'rectangle' },
+                fills: [{ type: 'image', assetId: 'pattern', fit: 'cover' }]
+              }
+            ]
+          }
+        ]
+      }
+    ];
+
+    const sketch = await exportSketch(doc, { fileName: 'fill.sketch', assets: store });
+    expect(sketch.ok).toBe(true);
+    const imported = await importSketch(sketch.data!.bytes, { fileName: 'fill.sketch' });
+    expect(imported.ok).toBe(true);
+    const importedNodes = collectNodes(imported.data!.document);
+    const patternNode = importedNodes.find((node) => node.kind === 'shape');
+    expect(patternNode).toBeDefined();
+    expect(Array.isArray(patternNode!.fills)).toBe(true);
+    const imageFill = (patternNode!.fills as { type?: string; assetId?: string }[]).find((fill) => fill.type === 'image');
+    expect(imageFill).toBeDefined();
+    expect(typeof imageFill!.assetId).toBe('string');
+    expect(imported.data!.document.assets.images.length).toBe(1);
+
+    const psd = await exportPsd(doc, { fileName: 'fill.psd', assets: store });
+    expect(psd.ok).toBe(true);
+    expect(psd.data!.degraded.some((item) => item.feature === 'fill.image')).toBe(true);
+  });
+
+  it('exposes cg convert CLI with output file and JSON report', async () => {
+    const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'cg-convert-cli-'));
+    const previousExitCode = process.exitCode;
+    try {
+      const inputPath = path.join(temp, 'cli-input.psd');
+      const outputPath = path.join(temp, 'cli-output.sketch');
+      const reportPath = path.join(temp, 'report.json');
+      await fs.writeFile(inputPath, psdFixture());
+      const output: string[] = [];
+      const stderr: string[] = [];
+      const program = createProgram({
+        stdout: (text) => output.push(text),
+        stderr: (text) => stderr.push(text)
+      });
+      await program.parseAsync([
+        'node',
+        'cg',
+        'convert',
+        '--input',
+        inputPath,
+        '--to',
+        'sketch',
+        '--output',
+        outputPath,
+        '--report',
+        reportPath
+      ]);
+      expect(process.exitCode).toBe(0);
+      expect(stderr).toEqual([]);
+      const report = JSON.parse(output.at(-1)!) as {
+        ok: boolean;
+        from: string;
+        to: string;
+        output: string;
+        bytes: number;
+        degraded: unknown[];
+      };
+      expect(report.ok).toBe(true);
+      expect(report.from).toBe('psd');
+      expect(report.to).toBe('sketch');
+      expect(report.output).toBe(outputPath);
+      expect(report.bytes).toBeGreaterThan(100);
+      const written = new Uint8Array(await fs.readFile(outputPath));
+      expect(written[0]).toBe(0x50);
+      expect(written[1]).toBe(0x4b);
+      const savedReport = JSON.parse(await fs.readFile(reportPath, 'utf8')) as { ok: boolean };
+      expect(savedReport.ok).toBe(true);
+    } finally {
+      process.exitCode = previousExitCode;
+      await fs.rm(temp, { recursive: true, force: true });
+    }
+  });
+
+  it('supports explicit PSD -> Sketch export and rejects unsupported formats', async () => {
+    const imported = await importPsd(psdFixture(), { fileName: 'sample.psd' });
+    expect(imported.ok).toBe(true);
+    const exported = await exportSketch(imported.data!.document, {
+      fileName: 'direct.sketch',
+      assets: imported.data!.assets
+    });
+    expect(exported.ok).toBe(true);
+    expect(exported.data!.bytes.byteLength).toBeGreaterThan(100);
+
+    const importedSketch = await importSketch(sketchFixture(), { fileName: 'sample.sketch' });
+    expect(importedSketch.ok).toBe(true);
+    const exportedPsd = await exportPsd(importedSketch.data!.document, {
+      fileName: 'direct.psd',
+      assets: importedSketch.data!.assets
+    });
+    expect(exportedPsd.ok).toBe(true);
+    expect(exportedPsd.data!.bytes.byteLength).toBeGreaterThan(100);
+
+    const unsupported = await convertDesign(psdFixture(), { to: 'png' as never });
+    expect(unsupported.ok).toBe(false);
+    expect(unsupported.errors[0]?.code).toBe('FORMAT_UNSUPPORTED');
+    const garbage = await convertDesign(new Uint8Array([1, 2, 3]), { to: 'sketch' });
+    expect(garbage.ok).toBe(false);
+    expect(garbage.errors[0]?.code).toBe('FORMAT_DETECT_FAILED');
+    const missingAssets = await exportSketch(imported.data!.document, { fileName: 'missing.sketch' });
+    expect(missingAssets.ok).toBe(false);
+    expect(missingAssets.errors[0]?.code).toBe('SKETCH_EXPORT_ASSETS_REQUIRED');
+  });
+});

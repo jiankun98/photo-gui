@@ -1,4 +1,14 @@
 {
   "files": [],
-  "references": [{ "path": "./packages/core" }, { "path": "./packages/widget" }, { "path": "./packages/agent" }]
+  "references": [
+    { "path": "./packages/core" },
+    { "path": "./packages/document" },
+    { "path": "./packages/formats/shared" },
+    { "path": "./packages/formats/sketch" },
+    { "path": "./packages/formats/psd" },
+    { "path": "./packages/formats/figma" },
+    { "path": "./packages/formats/convert" },
+    { "path": "./packages/widget" },
+    { "path": "./packages/agent" }
+  ]
 }

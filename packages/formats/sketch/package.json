@@ -1,0 +1,23 @@
+{
+  "name": "@canvas-gui/formats-sketch",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Browser-safe Sketch .sketch importer into the unified design document model.",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": ["dist"],
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc -b --pretty false"
+  },
+  "dependencies": {
+    "@canvas-gui/core": "workspace:*",
+    "@canvas-gui/document": "workspace:*",
+    "@canvas-gui/formats-shared": "workspace:*",
+    "fflate": "0.8.4"
+  }
+}

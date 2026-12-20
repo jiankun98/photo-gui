@@ -1,0 +1,59 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <style>
+      body { font: 12px/1.5 Inter, sans-serif; margin: 12px; color: #222; }
+      textarea { width: 100%; height: 300px; box-sizing: border-box; font: 11px/1.4 ui-monospace, monospace; }
+      button { margin: 4px 4px 4px 0; padding: 6px 10px; cursor: pointer; }
+      pre { white-space: pre-wrap; word-break: break-word; background: #f5f5f5; padding: 8px; max-height: 120px; overflow: auto; }
+      h3 { margin: 8px 0 4px; font-size: 12px; }
+    </style>
+  </head>
+  <body>
+    <h3>1. Export current page to canvas-gui Figma bridge JSON</h3>
+    <button id="export">Export current page</button>
+    <button id="download">Download JSON</button>
+    <h3>2. Import canvas-gui Figma bridge JSON into current page</h3>
+    <button id="import">Import JSON</button>
+    <p><textarea id="json" spellcheck="false" placeholder="Export JSON appears here; paste a .figma.json here to import."></textarea></p>
+    <pre id="status">Ready.</pre>
+    <script>
+      const jsonArea = document.getElementById('json');
+      const status = document.getElementById('status');
+      const setStatus = (value) => { status.textContent = typeof value === 'string' ? value : JSON.stringify(value, null, 2); };
+      document.getElementById('export').onclick = () => {
+        parent.postMessage({ pluginMessage: { type: 'export' } }, '*');
+        setStatus('Exporting current page...');
+      };
+      document.getElementById('download').onclick = () => {
+        if (!jsonArea.value) { setStatus('Nothing to download.'); return; }
+        const blob = new Blob([jsonArea.value], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'figma-bridge.figma.json';
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      };
+      document.getElementById('import').onclick = () => {
+        let payload;
+        try { payload = JSON.parse(jsonArea.value); } catch (error) { setStatus('Invalid JSON: ' + error.message); return; }
+        parent.postMessage({ pluginMessage: { type: 'import', payload } }, '*');
+        setStatus('Importing into current page...');
+      };
+      window.onmessage = (event) => {
+        const message = event.data.pluginMessage;
+        if (!message) return;
+        if (message.type === 'export-result') {
+          jsonArea.value = JSON.stringify(message.payload, null, 2);
+          setStatus('Export complete. Images embedded: ' + Object.keys(message.payload.images || {}).length);
+        } else if (message.type === 'status') {
+          setStatus(message.message);
+        } else if (message.type === 'error') {
+          setStatus('Error: ' + message.message);
+        }
+      };
+    </script>
+  </body>
+</html>

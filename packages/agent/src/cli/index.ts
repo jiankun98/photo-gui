@@ -10,7 +10,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { Command } from 'commander';
-import { toErrorShape } from '@canvas-gui/core/schema';
+import { sha256OfBytes, toErrorShape } from '@canvas-gui/core/schema';
+import { convertDesign } from '@canvas-gui/formats-convert';
 import { unpackPackageFile } from '@canvas-gui/core/package';
 import { Project } from '../sdk/project.js';
 
@@ -400,6 +401,72 @@ export function createProgram(io: CliIo = defaultIo): Command {
         const result = await opened.exportPackage(options.output, { executablePath: options.chromium });
         emit(io, result);
         process.exitCode = result.ok ? EXIT_OK : EXIT_FAILED;
+      } catch (error) {
+        process.exitCode = fail(io, error);
+      }
+    });
+
+  program
+    .command('convert')
+    .description('convert PSD/PSB, Sketch and Figma bridge JSON via UDD with a structured degradation report')
+    .requiredOption('--input <file>', 'input .psd/.psb/.sketch/.figma.json file')
+    .requiredOption('--to <format>', 'output format: psd | sketch | figma')
+    .option('--output <file>', 'output file path (default: sibling with target extension)')
+    .option('--report <file>', 'write JSON conversion report to a file')
+    .option('--page <id>', 'UDD page id for PSD output')
+    .option('--frame <id>', 'UDD frame id for PSD output')
+    .action(async (options) => {
+      try {
+        const input = path.resolve(options.input);
+        const to = String(options.to).toLowerCase();
+        if (to !== 'psd' && to !== 'sketch' && to !== 'figma') {
+          process.exitCode = fail(io, {
+            code: 'FORMAT_UNSUPPORTED',
+            message: '--to must be psd, sketch or figma',
+            stage: 'cli'
+          });
+          return;
+        }
+        const bytes = new Uint8Array(await fs.readFile(input));
+        const inputName = path.basename(input);
+        const stem = inputName.replace(/\.figma\.json$/i, '').replace(/\.[^.]+$/, '');
+        const defaultOutputName = to === 'figma' ? `${stem}.figma.json` : `${stem}.${to}`;
+        const output = options.output
+          ? path.resolve(options.output)
+          : path.join(path.dirname(input), defaultOutputName);
+        const result = await convertDesign(bytes, {
+          to,
+          fileName: inputName,
+          outputFileName: path.basename(output),
+          ...(options.page ? { pageId: String(options.page) } : {}),
+          ...(options.frame ? { frameId: String(options.frame) } : {})
+        });
+        if (!result.ok || !result.data) {
+          process.exitCode = fail(io, result.errors[0] ?? { code: 'CONVERT_FAILED', message: 'Conversion failed', stage: 'cli' });
+          return;
+        }
+        const data = result.data;
+        await fs.mkdir(path.dirname(output), { recursive: true });
+        await fs.writeFile(output, data.bytes);
+        const report = {
+          ok: true,
+          from: data.from,
+          to: data.to,
+          input,
+          output,
+          bytes: data.bytes.byteLength,
+          sha256: sha256OfBytes(data.bytes),
+          warnings: data.warnings,
+          unsupported: data.unsupported,
+          degraded: data.degraded
+        };
+        if (options.report) {
+          const reportPath = path.resolve(String(options.report));
+          await fs.mkdir(path.dirname(reportPath), { recursive: true });
+          await fs.writeFile(reportPath, `${JSON.stringify(report, null, 2)}\n`, 'utf8');
+        }
+        emit(io, report);
+        process.exitCode = EXIT_OK;
       } catch (error) {
         process.exitCode = fail(io, error);
       }

@@ -11,7 +11,8 @@ import path from 'node:path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
-import { toErrorShape } from '@canvas-gui/core/schema';
+import { sha256OfBytes, toErrorShape } from '@canvas-gui/core/schema';
+import { convertDesign } from '@canvas-gui/formats-convert';
 import { COMPONENT_EXAMPLES, listComponents, listStyleGroups } from '@canvas-gui/widget';
 import { Project } from '../sdk/project.js';
 
@@ -757,6 +758,64 @@ export function createMcpServer(): McpServer {
         const project = registry.get(projectId);
         const result = await project.exportPackage(path.join(project.directory, output));
         return jsonResult(result, !result.ok);
+      } catch (error) {
+        return errorResult(error);
+      }
+    }
+  );
+
+  server.registerTool(
+    'cg_convert',
+    {
+      title: 'Convert design file',
+      description:
+        'Convert PSD/PSB, Sketch and Figma bridge JSON via UDD. Writes the converted file and returns a structured degradation report.',
+      inputSchema: {
+        input: z.string(),
+        output: z.string(),
+        to: z.enum(['psd', 'sketch', 'figma']),
+        from: z.enum(['psd', 'sketch', 'figma']).optional(),
+        report: z.string().optional(),
+        pageId: z.string().optional(),
+        frameId: z.string().optional()
+      }
+    },
+    async ({ input, output, to, from, report, pageId, frameId }) => {
+      try {
+        const inputPath = path.resolve(input);
+        const outputPath = path.resolve(output);
+        const bytes = new Uint8Array(await fs.readFile(inputPath));
+        const result = await convertDesign(bytes, {
+          to,
+          ...(from ? { from } : {}),
+          fileName: path.basename(inputPath),
+          outputFileName: path.basename(outputPath),
+          ...(pageId ? { pageId } : {}),
+          ...(frameId ? { frameId } : {})
+        });
+        if (!result.ok || !result.data) {
+          return jsonResult({ ok: false, errors: result.errors, warnings: result.warnings }, true);
+        }
+        await fs.mkdir(path.dirname(outputPath), { recursive: true });
+        await fs.writeFile(outputPath, result.data.bytes);
+        const payload = {
+          ok: true,
+          from: result.data.from,
+          to: result.data.to,
+          input: inputPath,
+          output: outputPath,
+          bytes: result.data.bytes.byteLength,
+          sha256: sha256OfBytes(result.data.bytes),
+          warnings: result.data.warnings,
+          unsupported: result.data.unsupported,
+          degraded: result.data.degraded
+        };
+        if (report) {
+          const reportPath = path.resolve(report);
+          await fs.mkdir(path.dirname(reportPath), { recursive: true });
+          await fs.writeFile(reportPath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
+        }
+        return jsonResult(payload);
       } catch (error) {
         return errorResult(error);
       }

@@ -1,0 +1,22 @@
+{
+  "name": "@canvas-gui/formats-figma",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Figma bridge adapter: converts plugin/REST node JSON to/from UDD (no native .fig writer).",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": ["dist", "plugin"],
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc -b --pretty false"
+  },
+  "dependencies": {
+    "@canvas-gui/core": "workspace:*",
+    "@canvas-gui/document": "workspace:*",
+    "@canvas-gui/formats-shared": "workspace:*"
+  }
+}

@@ -425,3 +425,24 @@ cg preview design.cgpkg
 15. `agent` 不实现场景语义，只做编排与协议适配。
 16. `web` 不依赖 Node 专属模块与渲染器。
 17. 人侧第一阶段不写回设计文件。
+
+## 14. M1 扩展包边界（UDD 与格式适配器）
+
+M0/M1 在不改动上述 `core` / `Scene v1` / `.cgpkg` 语义的前提下新增：
+
+| 包 | 职责 | 依赖 |
+|---|---|---|
+| `@canvas-gui/document` | UDD 类型、校验、迁移、Scene 投影、内容寻址 `AssetStore`（Memory/IndexedDB） | 仅 `@canvas-gui/core/schema` |
+| `@canvas-gui/formats-shared` | 适配器契约、诊断/降级记录、安全 ZIP、纯 JS PNG 编码 | `document` + `core/schema` + `fflate` |
+| `@canvas-gui/formats-sketch` | `.sketch` ZIP+JSON 导入/导出 UDD，图片提取/写回与降级报告 | `formats-shared` + `document` |
+| `@canvas-gui/formats-psd` | PSD/PSB 导入/导出到 UDD（`ag-psd` + 纯数组解码 hooks）；导出写回图层/文字/图片/矢量/效果 | `formats-shared` + `document` + `ag-psd` |
+| `@canvas-gui/formats-figma` | Figma bridge：Plugin/REST 节点 JSON ↔ UDD；内置 Figma 插件（`plugin/`）；不读写原生 `.fig` | `formats-shared` + `document` |
+| `@canvas-gui/formats-convert` | 格式检测、PSD/PSB、Sketch、Figma bridge JSON 经 UDD 转换编排与降级报告 | `formats-shared` + `formats-sketch` + `formats-psd` + `formats-figma` + `document` |
+
+约束：
+
+- `document` 是导入/编辑事实源；`Scene` 只是投影目标，编译/渲染产物不能反向覆盖 UDD。
+- 格式适配器只做原生格式 ↔ UDD 映射与原始数据保留，不实现编辑器业务逻辑；不执行任何输入内容。
+- **Axure 适配已移除**；Figma 暂不做原生适配器，后续仅按官方客户端/插件桥接规划（原生 `.fig` 写入不承诺）。
+- 详细研究与决策见 `docs/research/` 与 ADR 0010–0016；格式转换使用与降级矩阵见 `docs/11-format-conversion.md`。  
+- `agent` 的 SDK / CLI / MCP 均暴露转换入口：`convertDesign`、`cg convert`、`cg_convert`；`formats/figma` 同时提供 Figma Plugin bridge（`packages/formats/figma/plugin`），其实际运行依赖官方 Figma 客户端。

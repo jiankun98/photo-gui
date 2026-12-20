@@ -15,3 +15,10 @@
 | [0007](0007-four-package-split.md) | 按受众分成 `core` / `agent` / `web` / `client` 四个包 | 已采纳，由 0009 扩展 |
 | [0008](0008-preview-html-is-not-a-design-file.md) | 可直接预览的 HTML 不替代设计文件 | 已采纳 |
 | [0009](0009-widget-package-and-full-css-style.md) | `widget` 独立成包，组件参数采用结构化字段 + 完整 CSS `style` 映射 | 已采纳 |
+| [0010](0010-udd-independent-document-model.md) | UDD 作为独立文档模型，Scene v1 只作投影目标 | 已采纳 |
+| [0011](0011-browser-first-worker-architecture.md) | 浏览器优先与 Worker 可运行边界 | 已采纳 |
+| [0012](0012-format-adapter-contract-and-degradation.md) | 格式适配器契约与显式降级报告 | 已采纳 |
+| [0013](0013-format-scope-without-axure.md) | 格式范围：PSD/Sketch 导入、Figma 后置、移除 Axure | 已采纳 |
+| [0014](0014-editor-konva-overlay-renderer-port.md) | 编辑器混合渲染：Editor core + Konva 候选 + DOM/SVG 覆盖层 | 已采纳（M2 实施） |
+| [0015](0015-untrusted-format-security-limits.md) | 不可信设计文件与归档安全限制 | 已采纳 |
+| [0016](0016-udd-schema-versioning-and-migration.md) | UDD 独立版本化与显式迁移 | 已采纳 |

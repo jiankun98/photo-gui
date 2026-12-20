@@ -1,0 +1,41 @@
+{
+  "ok": true,
+  "from": "psd",
+  "to": "figma",
+  "input": "D:\\code\\photo-gui\\examples\\sample-poster.psd",
+  "output": "D:\\code\\photo-gui\\examples\\sample-poster.figma.json",
+  "bytes": 28287,
+  "sha256": "23695afc49932992f1cc0926f070035aaaf237d6cf499ddc2b5b5447844be9c5",
+  "warnings": [],
+  "unsupported": [],
+  "degraded": [
+    {
+      "feature": "vector.shape-without-path",
+      "strategy": "rectangle-fallback",
+      "message": "Vector fill had no readable vector mask; approximated as a rectangle",
+      "nodeId": "layer-4",
+      "path": "layers/2/children/0"
+    },
+    {
+      "feature": "text.bounds",
+      "strategy": "estimate-from-font-size",
+      "message": "Text layer bounds were empty; estimated from font size and line count",
+      "nodeId": "layer-5",
+      "path": "layers/2/children/1"
+    },
+    {
+      "feature": "text.bounds",
+      "strategy": "estimate-from-font-size",
+      "message": "Text layer bounds were empty; estimated from font size and line count",
+      "nodeId": "layer-6",
+      "path": "layers/2/children/2"
+    },
+    {
+      "feature": "vector.shape-without-path",
+      "strategy": "rectangle-fallback",
+      "message": "Vector fill had no readable vector mask; approximated as a rectangle",
+      "nodeId": "layer-8",
+      "path": "layers/4"
+    }
+  ]
+}

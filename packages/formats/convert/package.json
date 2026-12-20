@@ -1,0 +1,25 @@
+{
+  "name": "@canvas-gui/formats-convert",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Browser-safe conversion orchestrator between PSD, Sketch and UDD.",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": ["dist"],
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc -b --pretty false"
+  },
+  "dependencies": {
+    "@canvas-gui/core": "workspace:*",
+    "@canvas-gui/document": "workspace:*",
+    "@canvas-gui/formats-shared": "workspace:*",
+    "@canvas-gui/formats-sketch": "workspace:*",
+    "@canvas-gui/formats-psd": "workspace:*",
+    "@canvas-gui/formats-figma": "workspace:*"
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "name": "@canvas-gui/formats-shared",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Browser-safe format adapter contracts, diagnostics, degradation reports and safe ZIP helpers.",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": ["dist"],
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc -b --pretty false"
+  },
+  "dependencies": {
+    "@canvas-gui/core": "workspace:*",
+    "@canvas-gui/document": "workspace:*",
+    "fflate": "0.8.4"
+  }
+}
