@@ -174,6 +174,7 @@ async function mapFills(
         .slice()
         .sort((a, b) => a.position - b.position)
         .map((stop) => ({
+          _class: 'gradientStop',
           position: stop.position,
           color: colorJsonOrFallback(stop.color, ctx, 'fill.gradient.color', node.id)
         }));
