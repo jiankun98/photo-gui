@@ -15,7 +15,7 @@
 
 import { failResult, okResult, type CgErrorShape, type Result } from '@canvas-gui/core/schema';
 import { readPngSize, type PackageContents } from '@canvas-gui/core/package/browser';
-import { preferredFontFamily, readFontNames } from '@canvas-gui/formats-shared';
+import { parseColor, preferredFontFamily, readFontNames } from '@canvas-gui/formats-shared';
 import {
   MemoryAssetStore,
   createUddDocument,
@@ -157,6 +157,26 @@ function parseLinearGradient(value: string): UddFill | undefined {
   };
 }
 
+/** Keep an opaque bottom gradient when a layered CSS background cannot be rendered. */
+function opaqueBaseGradient(style: StyleMap | undefined): UddFill | undefined {
+  if (typeof style?.background !== 'string') return undefined;
+  const background = style.background.trim();
+  let depth = 0;
+  let lastSeparator = -1;
+  for (let i = 0; i < background.length; i += 1) {
+    const char = background[i];
+    if (char === '(') depth += 1;
+    else if (char === ')') depth -= 1;
+    else if (char === ',' && depth === 0) lastSeparator = i;
+  }
+  if (lastSeparator < 0) return undefined;
+  const fill = parseLinearGradient(background.slice(lastSeparator + 1).trim());
+  if (!fill || fill.type !== 'gradient' || !fill.stops.every((stop) => parseColor(stop.color)?.a === 1)) {
+    return undefined;
+  }
+  return fill;
+}
+
 /** 判断 style 能否结构化表达为填充；不能则需要栅格化。 */
 function fillsFromStyle(style: StyleMap | undefined): { fills: UddFill[] } | { raster: true; reason: string } {
   const fills: UddFill[] = [];
@@ -164,6 +184,7 @@ function fillsFromStyle(style: StyleMap | undefined): { fills: UddFill[] } | { r
   const backgroundColor = typeof style?.backgroundColor === 'string' ? style.backgroundColor.trim() : '';
 
   if (background !== '') {
+    if (parseColor(background)) return { fills: [{ type: 'solid', color: background }] };
     // 多层渐变、径向渐变、url() 图片都无法映射到单个 PSD 填充。
     const gradientCount = (background.match(/-gradient\(/g) ?? []).length;
     if (gradientCount > 1) return { raster: true, reason: 'stacked-css-gradients' };
@@ -459,7 +480,19 @@ export async function importSceneToUdd(
       const parsed = fillsFromStyle(style);
       if ('raster' in parsed) {
         // 复杂背景无法结构化表达：栅格化该节点。
-        return registerRaster(node, frame, parsed.reason);
+        const raster = options.rasterize ? await registerRaster(node, frame, parsed.reason) : undefined;
+        if (raster) return raster;
+        const base = opaqueBaseGradient(style);
+        if (base) {
+          degraded.push({
+            feature: 'scene.box',
+            strategy: 'base-gradient',
+            message: `Node "${node.name ?? node.id}" retained its opaque base gradient; upper background layers were unavailable`,
+            nodeId: node.id
+          });
+          return { ...common, kind: 'shape', shape: { type: 'rectangle' }, fills: [base] };
+        }
+        return options.rasterize ? undefined : registerRaster(node, frame, parsed.reason);
       }
       const cornerRadius = parseStyleNumber(style.borderRadius);
       const borderWidth = parsePx(style.borderWidth);

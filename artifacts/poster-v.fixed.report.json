@@ -1,0 +1,367 @@
+{
+  "ok": true,
+  "from": "cgpkg",
+  "to": "sketch",
+  "input": "C:\\Users\\54751\\Desktop\\poster-v.cgpkg",
+  "output": "D:\\code\\photo-gui\\artifacts\\poster-v.fixed.sketch",
+  "bytes": 2908526,
+  "sha256": "fd98991e13ea4b19256a5ee738fb86e166114f5f806c964af993182590d32b52",
+  "warnings": [],
+  "unsupported": [],
+  "degraded": [
+    {
+      "feature": "font.name-mapping",
+      "strategy": "use-font-name-table",
+      "message": "Font \"font-main\" was declared as \"0Rzcpqtj_ExtraHeavy7d8d0f43e727f3d3\"; the font file registers as \"REEJI-QingtianGB\" (PostScript \"REEJI-QingtianGB-ExtraHeavy\")",
+      "nodeId": "font-main"
+    },
+    {
+      "feature": "font.name-mapping",
+      "strategy": "use-font-name-table",
+      "message": "Font \"font-sans\" was declared as \"Noto Sans SC\"; the font file registers as \"Noto Sans SC\" (PostScript \"NotoSansSC-Thin\")",
+      "nodeId": "font-sans"
+    },
+    {
+      "feature": "font.name-mapping",
+      "strategy": "use-font-name-table",
+      "message": "Font \"font-footer\" was declared as \"XinGothic W4S\"; the font file registers as \"信黑简\" (PostScript \"XinGothic-W4S\")",
+      "nodeId": "font-footer"
+    },
+    {
+      "feature": "scene.box",
+      "strategy": "rasterize",
+      "message": "Node \"深空背景\" was rasterized (stacked-css-gradients); it is no longer editable in the target format",
+      "nodeId": "bg"
+    },
+    {
+      "feature": "scene.box",
+      "strategy": "rasterize",
+      "message": "Node \"标题区冷光\" was rasterized (unsupported-css-background); it is no longer editable in the target format",
+      "nodeId": "glow-title"
+    },
+    {
+      "feature": "scene.canvas",
+      "strategy": "rasterize",
+      "message": "Node \"星点·噪点·暗角\" was rasterized (canvas-script); it is no longer editable in the target format",
+      "nodeId": "ca-atmo"
+    },
+    {
+      "feature": "scene.svg",
+      "strategy": "rasterize",
+      "message": "Node \"透视大厅·网格·电路\" was rasterized (svg-source); it is no longer editable in the target format",
+      "nodeId": "svg-arch"
+    },
+    {
+      "feature": "scene.svg",
+      "strategy": "rasterize",
+      "message": "Node \"弧形LED数据屏\" was rasterized (svg-source); it is no longer editable in the target format",
+      "nodeId": "svg-screen"
+    },
+    {
+      "feature": "scene.svg",
+      "strategy": "rasterize",
+      "message": "Node \"能量光带·光锥·光斑\" was rasterized (svg-source); it is no longer editable in the target format",
+      "nodeId": "svg-beams"
+    },
+    {
+      "feature": "scene.svg",
+      "strategy": "rasterize",
+      "message": "Node \"全息演讲舞台·桁架\" was rasterized (svg-source); it is no longer editable in the target format",
+      "nodeId": "svg-stage"
+    },
+    {
+      "feature": "scene.svg",
+      "strategy": "rasterize",
+      "message": "Node \"HUD 环形仪表\" was rasterized (svg-source); it is no longer editable in the target format",
+      "nodeId": "svg-hud"
+    },
+    {
+      "feature": "scene.svg",
+      "strategy": "rasterize",
+      "message": "Node \"数字科技核心\" was rasterized (svg-source); it is no longer editable in the target format",
+      "nodeId": "svg-core"
+    },
+    {
+      "feature": "scene.svg",
+      "strategy": "rasterize",
+      "message": "Node \"数据面板·波形\" was rasterized (svg-source); it is no longer editable in the target format",
+      "nodeId": "svg-p1"
+    },
+    {
+      "feature": "scene.svg",
+      "strategy": "rasterize",
+      "message": "Node \"数据面板·拓扑\" was rasterized (svg-source); it is no longer editable in the target format",
+      "nodeId": "svg-p2"
+    },
+    {
+      "feature": "scene.svg",
+      "strategy": "rasterize",
+      "message": "Node \"会议议题箭头 01 技术分享\" was rasterized (svg-source); it is no longer editable in the target format",
+      "nodeId": "svg-flow-1"
+    },
+    {
+      "feature": "scene.svg",
+      "strategy": "rasterize",
+      "message": "Node \"会议议题箭头 02 开发经验\" was rasterized (svg-source); it is no longer editable in the target format",
+      "nodeId": "svg-flow-2"
+    },
+    {
+      "feature": "scene.svg",
+      "strategy": "rasterize",
+      "message": "Node \"会议议题箭头 03 架构交流\" was rasterized (svg-source); it is no longer editable in the target format",
+      "nodeId": "svg-flow-3"
+    },
+    {
+      "feature": "scene.svg",
+      "strategy": "rasterize",
+      "message": "Node \"会议议题箭头 04 AI 与未来\" was rasterized (svg-source); it is no longer editable in the target format",
+      "nodeId": "svg-flow-4"
+    },
+    {
+      "feature": "scene.svg",
+      "strategy": "rasterize",
+      "message": "Node \"会议议题箭头 05 开源协作\" was rasterized (svg-source); it is no longer editable in the target format",
+      "nodeId": "svg-flow-5"
+    },
+    {
+      "feature": "scene.svg",
+      "strategy": "rasterize",
+      "message": "Node \"金属装饰·线框立方体\" was rasterized (svg-source); it is no longer editable in the target format",
+      "nodeId": "svg-misc"
+    },
+    {
+      "feature": "scene.svg",
+      "strategy": "rasterize",
+      "message": "Node \"观众席剪影\" was rasterized (svg-source); it is no longer editable in the target format",
+      "nodeId": "svg-audience"
+    },
+    {
+      "feature": "scene.canvas",
+      "strategy": "rasterize",
+      "message": "Node \"数字雨·粒子·光斑\" was rasterized (canvas-script); it is no longer editable in the target format",
+      "nodeId": "ca-fx"
+    },
+    {
+      "feature": "scene.svg",
+      "strategy": "rasterize",
+      "message": "Node \"分隔线·刻度·括号\" was rasterized (svg-source); it is no longer editable in the target format",
+      "nodeId": "svg-ui"
+    },
+    {
+      "feature": "scene.svg",
+      "strategy": "rasterize",
+      "message": "Node \"二维码占位框\" was rasterized (svg-source); it is no longer editable in the target format",
+      "nodeId": "svg-qr"
+    },
+    {
+      "feature": "font.not-embedded",
+      "strategy": "family-name-only",
+      "message": "Text \"顶部左：TECH SUMMIT 2026\" references font \"Noto Sans SC\"; PSD text layers cannot embed font bytes, so the font must be installed to render identically",
+      "nodeId": "top-l"
+    },
+    {
+      "feature": "font.not-embedded",
+      "strategy": "family-name-only",
+      "message": "Text \"顶部右：DEVELOPER COMMUNITY\" references font \"Noto Sans SC\"; PSD text layers cannot embed font bytes, so the font must be installed to render identically",
+      "nodeId": "top-r"
+    },
+    {
+      "feature": "font.not-embedded",
+      "strategy": "family-name-only",
+      "message": "Text \"辅助标语\" references font \"Noto Sans SC\"; PSD text layers cannot embed font bytes, so the font must be installed to render identically",
+      "nodeId": "top-c"
+    },
+    {
+      "feature": "font.not-embedded",
+      "strategy": "family-name-only",
+      "message": "Text \"引题\" references font \"Noto Sans SC\"; PSD text layers cannot embed font bytes, so the font must be installed to render identically",
+      "nodeId": "eyebrow"
+    },
+    {
+      "feature": "font.not-embedded",
+      "strategy": "family-name-only",
+      "message": "Text \"主标题 DEVELOPER\" references font \"REEJI-QingtianGB\"; PSD text layers cannot embed font bytes, so the font must be installed to render identically",
+      "nodeId": "title-developer"
+    },
+    {
+      "feature": "font.not-embedded",
+      "strategy": "family-name-only",
+      "message": "Text \"主标题 TECH SUMMIT\" references font \"REEJI-QingtianGB\"; PSD text layers cannot embed font bytes, so the font must be installed to render identically",
+      "nodeId": "title-tech"
+    },
+    {
+      "feature": "font.not-embedded",
+      "strategy": "family-name-only",
+      "message": "Text \"中文副标题\" references font \"REEJI-QingtianGB\"; PSD text layers cannot embed font bytes, so the font must be installed to render identically",
+      "nodeId": "title-cn"
+    },
+    {
+      "feature": "font.not-embedded",
+      "strategy": "family-name-only",
+      "message": "Text \"序号 01\" references font \"Noto Sans SC\"; PSD text layers cannot embed font bytes, so the font must be installed to render identically",
+      "nodeId": "card-1-idx"
+    },
+    {
+      "feature": "font.not-embedded",
+      "strategy": "family-name-only",
+      "message": "Text \"议题 技术分享\" references font \"Noto Sans SC\"; PSD text layers cannot embed font bytes, so the font must be installed to render identically",
+      "nodeId": "card-1-cn"
+    },
+    {
+      "feature": "font.not-embedded",
+      "strategy": "family-name-only",
+      "message": "Text \"议题英文 TECH TALK\" references font \"Noto Sans SC\"; PSD text layers cannot embed font bytes, so the font must be installed to render identically",
+      "nodeId": "card-1-en"
+    },
+    {
+      "feature": "font.not-embedded",
+      "strategy": "family-name-only",
+      "message": "Text \"序号 02\" references font \"Noto Sans SC\"; PSD text layers cannot embed font bytes, so the font must be installed to render identically",
+      "nodeId": "card-2-idx"
+    },
+    {
+      "feature": "font.not-embedded",
+      "strategy": "family-name-only",
+      "message": "Text \"议题 开发经验\" references font \"Noto Sans SC\"; PSD text layers cannot embed font bytes, so the font must be installed to render identically",
+      "nodeId": "card-2-cn"
+    },
+    {
+      "feature": "font.not-embedded",
+      "strategy": "family-name-only",
+      "message": "Text \"议题英文 DEV EXPERIENCE\" references font \"Noto Sans SC\"; PSD text layers cannot embed font bytes, so the font must be installed to render identically",
+      "nodeId": "card-2-en"
+    },
+    {
+      "feature": "font.not-embedded",
+      "strategy": "family-name-only",
+      "message": "Text \"序号 03\" references font \"Noto Sans SC\"; PSD text layers cannot embed font bytes, so the font must be installed to render identically",
+      "nodeId": "card-3-idx"
+    },
+    {
+      "feature": "font.not-embedded",
+      "strategy": "family-name-only",
+      "message": "Text \"议题 架构交流\" references font \"Noto Sans SC\"; PSD text layers cannot embed font bytes, so the font must be installed to render identically",
+      "nodeId": "card-3-cn"
+    },
+    {
+      "feature": "font.not-embedded",
+      "strategy": "family-name-only",
+      "message": "Text \"议题英文 SYSTEM ARCHITECTURE\" references font \"Noto Sans SC\"; PSD text layers cannot embed font bytes, so the font must be installed to render identically",
+      "nodeId": "card-3-en"
+    },
+    {
+      "feature": "font.not-embedded",
+      "strategy": "family-name-only",
+      "message": "Text \"序号 04\" references font \"Noto Sans SC\"; PSD text layers cannot embed font bytes, so the font must be installed to render identically",
+      "nodeId": "card-4-idx"
+    },
+    {
+      "feature": "font.not-embedded",
+      "strategy": "family-name-only",
+      "message": "Text \"议题 AI 与未来\" references font \"Noto Sans SC\"; PSD text layers cannot embed font bytes, so the font must be installed to render identically",
+      "nodeId": "card-4-cn"
+    },
+    {
+      "feature": "font.not-embedded",
+      "strategy": "family-name-only",
+      "message": "Text \"议题英文 AI FUTURE\" references font \"Noto Sans SC\"; PSD text layers cannot embed font bytes, so the font must be installed to render identically",
+      "nodeId": "card-4-en"
+    },
+    {
+      "feature": "font.not-embedded",
+      "strategy": "family-name-only",
+      "message": "Text \"序号 05\" references font \"Noto Sans SC\"; PSD text layers cannot embed font bytes, so the font must be installed to render identically",
+      "nodeId": "card-5-idx"
+    },
+    {
+      "feature": "font.not-embedded",
+      "strategy": "family-name-only",
+      "message": "Text \"议题 开源协作\" references font \"Noto Sans SC\"; PSD text layers cannot embed font bytes, so the font must be installed to render identically",
+      "nodeId": "card-5-cn"
+    },
+    {
+      "feature": "font.not-embedded",
+      "strategy": "family-name-only",
+      "message": "Text \"议题英文 OPEN SOURCE\" references font \"Noto Sans SC\"; PSD text layers cannot embed font bytes, so the font must be installed to render identically",
+      "nodeId": "card-5-en"
+    },
+    {
+      "feature": "font.not-embedded",
+      "strategy": "family-name-only",
+      "message": "Text \"DATE 标签\" references font \"Noto Sans SC\"; PSD text layers cannot embed font bytes, so the font must be installed to render identically",
+      "nodeId": "lbl-date"
+    },
+    {
+      "feature": "font.not-embedded",
+      "strategy": "family-name-only",
+      "message": "Text \"DATE 值\" references font \"Noto Sans SC\"; PSD text layers cannot embed font bytes, so the font must be installed to render identically",
+      "nodeId": "val-date"
+    },
+    {
+      "feature": "font.not-embedded",
+      "strategy": "family-name-only",
+      "message": "Text \"TIME 标签\" references font \"Noto Sans SC\"; PSD text layers cannot embed font bytes, so the font must be installed to render identically",
+      "nodeId": "lbl-time"
+    },
+    {
+      "feature": "font.not-embedded",
+      "strategy": "family-name-only",
+      "message": "Text \"TIME 值\" references font \"Noto Sans SC\"; PSD text layers cannot embed font bytes, so the font must be installed to render identically",
+      "nodeId": "val-time"
+    },
+    {
+      "feature": "font.not-embedded",
+      "strategy": "family-name-only",
+      "message": "Text \"LOCATION 标签\" references font \"Noto Sans SC\"; PSD text layers cannot embed font bytes, so the font must be installed to render identically",
+      "nodeId": "lbl-loc"
+    },
+    {
+      "feature": "font.not-embedded",
+      "strategy": "family-name-only",
+      "message": "Text \"LOCATION 值\" references font \"Noto Sans SC\"; PSD text layers cannot embed font bytes, so the font must be installed to render identically",
+      "nodeId": "val-loc"
+    },
+    {
+      "feature": "font.not-embedded",
+      "strategy": "family-name-only",
+      "message": "Text \"示意信息标签文字\" references font \"Noto Sans SC\"; PSD text layers cannot embed font bytes, so the font must be installed to render identically",
+      "nodeId": "badge-text"
+    },
+    {
+      "feature": "font.not-embedded",
+      "strategy": "family-name-only",
+      "message": "Text \"口号 JOIN\" references font \"Noto Sans SC\"; PSD text layers cannot embed font bytes, so the font must be installed to render identically",
+      "nodeId": "join"
+    },
+    {
+      "feature": "font.not-embedded",
+      "strategy": "family-name-only",
+      "message": "Text \"口号 BUILD·SHARE·EVOLVE\" references font \"Noto Sans SC\"; PSD text layers cannot embed font bytes, so the font must be installed to render identically",
+      "nodeId": "bse"
+    },
+    {
+      "feature": "font.not-embedded",
+      "strategy": "family-name-only",
+      "message": "Text \"按钮文字\" references font \"Noto Sans SC\"; PSD text layers cannot embed font bytes, so the font must be installed to render identically",
+      "nodeId": "btn-text"
+    },
+    {
+      "feature": "font.not-embedded",
+      "strategy": "family-name-only",
+      "message": "Text \"二维码占位字\" references font \"Noto Sans SC\"; PSD text layers cannot embed font bytes, so the font must be installed to render identically",
+      "nodeId": "qr-center"
+    },
+    {
+      "feature": "font.not-embedded",
+      "strategy": "family-name-only",
+      "message": "Text \"二维码说明\" references font \"Noto Sans SC\"; PSD text layers cannot embed font bytes, so the font must be installed to render identically",
+      "nodeId": "qr-cap"
+    },
+    {
+      "feature": "font.not-embedded",
+      "strategy": "family-name-only",
+      "message": "Text \"落款：字体全名\" references font \"信黑简\"; PSD text layers cannot embed font bytes, so the font must be installed to render identically",
+      "nodeId": "footer"
+    }
+  ]
+}

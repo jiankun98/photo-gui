@@ -9,6 +9,7 @@
 import {
   failResult,
   okResult,
+  sha1OfBytes,
   sha256OfText,
   type CgErrorShape,
   type Result
@@ -628,9 +629,9 @@ async function resolveImageRef(
     );
     return undefined;
   }
-  const extension =
-    asset.mime === 'image/jpeg' ? 'jpg' : asset.mime === 'image/webp' ? 'webp' : asset.mime === 'image/gif' ? 'gif' : 'png';
-  const ref = `images/${asset.sha256}.${extension}`;
+  // Sketch stores image data under an extensionless content identifier. The
+  // MSJSONFileReference must point to that same entry in the archive.
+  const ref = `images/${sha1OfBytes(stored.bytes)}`;
   ctx.imageRefs.set(assetId, ref);
   ctx.files.set(ref, stored.bytes);
   return ref;

@@ -128,7 +128,10 @@ export function createNodeRasterizer(options: NodeRasterizerOptions): SceneRaste
         executablePath,
         ...(options.timeoutMs ? { timeoutMs: options.timeoutMs } : {})
       });
-      if (!rendered.ok || !rendered.png) return undefined;
+      if (!rendered.ok || !rendered.png) {
+        const details = rendered.errors.map((error) => error.message).join('; ');
+        throw new Error(details || 'Chromium did not return a PNG');
+      }
       return rendered.png;
     } finally {
       await fs.rm(temp, { recursive: true, force: true });

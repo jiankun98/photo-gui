@@ -447,7 +447,15 @@ function imageSizeFromBytes(bytes: Uint8Array): { width: number; height: number 
   return undefined;
 }
 
-function mimeFromPath(path: string): string {
+function imageMime(path: string, bytes: Uint8Array): string {
+  // Native Sketch image references often have no file extension.
+  if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return 'image/png';
+  if (bytes[0] === 0xff && bytes[1] === 0xd8) return 'image/jpeg';
+  if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46) return 'image/gif';
+  if (
+    bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
+    bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50
+  ) return 'image/webp';
   const lower = path.toLowerCase();
   if (lower.endsWith('.png')) return 'image/png';
   if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
@@ -477,7 +485,10 @@ async function registerSketchImage(
 ): Promise<UddImageAsset | undefined> {
   const existing = ctx.images.get(ref);
   if (existing) return existing;
-  const bytes = ctx.files.get(ref) ?? ctx.files.get(ref.replace(/^images\//, ''));
+  const paths = [ref, ref.replace(/^images\//, '')];
+  const bytes = paths.flatMap((path) => [path, `${path}.png`, `${path}.jpg`, `${path}.jpeg`, `${path}.webp`, `${path}.gif`])
+    .map((path) => ctx.files.get(path))
+    .find((data) => data !== undefined);
   if (!bytes) {
     ctx.unsupported.push({
       feature: 'image',
@@ -492,7 +503,7 @@ async function registerSketchImage(
     );
     return undefined;
   }
-  const mime = mimeFromPath(ref);
+  const mime = imageMime(ref, bytes);
   const stored = await ctx.store.put(bytes, mime);
   const dimensions = imageSizeFromBytes(bytes);
   const width = dimensions?.width ?? Math.max(1, Math.round(fallbackWidth));
