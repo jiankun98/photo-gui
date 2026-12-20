@@ -885,18 +885,41 @@ async function convertNode(
   if (node.kind === 'image') {
     const ref = await resolveImageRef(ctx, node, node.image.assetId);
     if (!ref) return undefined;
-    return baseLayer(node, frame, ctx, {
-      _class: 'bitmap',
-      image: {
-        _class: 'MSJSONFileReference',
-        _ref_class: 'MSImageData',
-        _ref: ref
-      },
-      fillReplacesImage: false,
-      intendedDPI: 72
-      // 注意：不要写 clippingMask。它是 shape/path 层的字段，Sketch 的 bitmap 层没有；
-      // 早期版本写成字符串 '{{0, 0}, {1, 1}}'，导致 Figma 导入时整层被跳过（只显示文字）。
+    // 图片用「矩形 + 图案填充」表达，而不是 bitmap 层。
+    //
+    // 真实 Sketch 文件（macOS UI Kit 等）里 bitmap 层几乎不出现，图片一律挂在
+    // rectangle 图层的 pattern fill 上。Figma 的 .sketch 导入器对 bitmap 层支持不好——
+    // 会建出图层却渲染不出图片（表现为空白或纯黑）。图案填充则能正常导入。
+    const patternFillType =
+      node.image.fit === 'tile' ? 0 : node.image.fit === 'fill' ? 2 : node.image.fit === 'contain' ? 3 : 1;
+    const layer = await baseLayer(node, frame, ctx, {
+      _class: 'rectangle',
+      edited: false,
+      isClosed: true,
+      fixedRadius: 0,
+      points: rectanglePoints(0)
     });
+    const style = layer.style as Record<string, unknown>;
+    style.fills = [
+      {
+        _class: 'fill',
+        isEnabled: true,
+        fillType: 4,
+        image: {
+          _class: 'MSJSONFileReference',
+          _ref_class: 'MSImageData',
+          _ref: ref
+        },
+        patternFillType,
+        patternTileScale: 1,
+        contextSettings: {
+          _class: 'graphicsContextSettings',
+          blendMode: 0,
+          opacity: 1
+        }
+      }
+    ];
+    return layer;
   }
 
   return undefined;

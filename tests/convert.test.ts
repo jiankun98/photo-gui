@@ -269,7 +269,9 @@ describe('format conversion via UDD', () => {
     expect(kinds).toContain('frame');
     expect(kinds).toContain('shape');
     expect(kinds).toContain('text');
-    expect(kinds).toContain('image');
+    // 图片导出为「矩形 + 图案填充」（真实 Sketch 文件的惯用表达，Figma 能正常渲染），
+    // 回读为带图片填充的 shape，而不是独立的 image 节点。
+    expect(kinds).toContain('shape');
     expect(collectText(document)).toEqual(['Hello Convert']);
     expect(reimported.data!.document.assets.images.length).toBeGreaterThan(0);
     const stored = await reimported.data!.assets.get(
@@ -950,17 +952,16 @@ describe('.cgpkg -> design formats', () => {
   });
 });
 
-describe('Sketch bitmap layer shape', () => {
-  it('writes no clippingMask on bitmap layers', async () => {
-    // 回归：早期导出器给 bitmap 层写了字符串 clippingMask '{{0, 0}, {1, 1}}'。
-    // Sketch 的 bitmap 层没有这个字段（它属于 shape/path 层），Figma 导入时
-    // 会整层跳过，表现为"只有文字层、图片层全丢"。
+describe('Sketch image layers', () => {
+  it('exports images as rectangle + pattern fill, not bitmap layers', async () => {
+    // 回归：早期导出器用 bitmap 层写图片，Figma 导入 .sketch 时会建出图层却渲染不出
+    // 图片（空白/纯黑）。真实 Sketch 文件一律把图片挂在 rectangle 的 pattern fill 上。
     const store = new MemoryAssetStore();
     const png = encodePngRgba(2, 2, new Uint8Array(2 * 2 * 4).fill(200))!;
     const stored = await store.put(png, 'image/png');
     const doc = createUddDocument({
       format: 'sketch',
-      fileName: 'bitmap.sketch',
+      fileName: 'image.sketch',
       mime: 'application/vnd.sketch',
       sha256: 'e'.repeat(64),
       byteLength: 1,
@@ -1007,25 +1008,29 @@ describe('Sketch bitmap layer shape', () => {
       source: 'test'
     });
 
-    const exported = await exportSketch(doc, { fileName: 'bitmap.sketch', assets: store });
+    const exported = await exportSketch(doc, { fileName: 'image.sketch', assets: store });
     expect(exported.ok).toBe(true);
     const files = readFormatZip(exported.data!.bytes).files;
     const pageName = [...files.keys()].find((name) => name.startsWith('pages/'))!;
     const page = JSON.parse(new TextDecoder().decode(files.get(pageName)!)) as Record<string, unknown>;
 
     let bitmaps = 0;
+    let patternRects = 0;
     const walk = (node: Record<string, unknown>): void => {
-      if (node._class === 'bitmap') {
-        bitmaps += 1;
-        expect(node.clippingMask).toBeUndefined();
-        expect(node.image).toBeDefined();
+      if (node._class === 'bitmap') bitmaps += 1;
+      const style = node.style as Record<string, unknown> | undefined;
+      const fills = (style?.fills ?? []) as Record<string, unknown>[];
+      if (node._class === 'rectangle' && fills.some((fill) => fill.fillType === 4 && fill.image)) {
+        patternRects += 1;
       }
       for (const child of (node.layers ?? []) as Record<string, unknown>[]) walk(child);
     };
     walk(page);
-    expect(bitmaps).toBe(1);
+    expect(bitmaps).toBe(0);
+    expect(patternRects).toBe(1);
   });
 });
+
 
 describe('font name mapping', () => {
   it('reads font name tables and writes PostScript names into PSD text layers', async () => {
