@@ -437,6 +437,26 @@ function parseSvgPathToPsdPaths(
   return result;
 }
 
+/**
+ * 矩形轮廓（四角直线锚点）。
+ *
+ * 必须与 vectorFill 成对写入：Photoshop 遇到"有矢量填充但无矢量遮罩"的图层，
+ * 会把填充应用到整个画布而不是图层范围——表现为该图层盖住下方所有内容。
+ */
+function rectBezierPaths(frame: UddFrame): BezierPath[] {
+  const x0 = frame.x;
+  const y0 = frame.y;
+  const x1 = frame.x + frame.width;
+  const y1 = frame.y + frame.height;
+  const knots: BezierKnot[] = [
+    { linked: true, points: [x0, y0, x0, y0, x0, y0] },
+    { linked: true, points: [x1, y0, x1, y0, x1, y0] },
+    { linked: true, points: [x1, y1, x1, y1, x1, y1] },
+    { linked: true, points: [x0, y1, x0, y1, x0, y1] }
+  ];
+  return [{ open: false, knots, fillRule: 'non-zero' }];
+}
+
 function ellipseBezierPaths(frame: UddFrame): BezierPath[] {
   const cx = frame.x + frame.width / 2;
   const cy = frame.y + frame.height / 2;
@@ -680,7 +700,15 @@ function backgroundLayerFromFills(
     blendMode: 'normal',
     imageData: preview
   };
-  if (vectorFill) layer.vectorFill = vectorFill;
+  if (vectorFill) {
+    layer.vectorFill = vectorFill;
+    // vectorFill 必须配 vectorMask，否则 Photoshop 会把填充铺满整个画布。
+    layer.vectorMask = {
+      paths: rectBezierPaths({ x: 0, y: 0, width, height }),
+      disable: false,
+      invert: false
+    };
+  }
   return layer;
 }
 
@@ -1100,7 +1128,11 @@ async function convertNode(
       imageData: preview,
       ...(vectorFill ? { vectorFill } : {}),
       ...(vectorStroke ? { vectorStroke } : {}),
-      ...(effects ? { effects } : {})
+      ...(effects ? { effects } : {}),
+      // vectorFill 必须配 vectorMask，否则 Photoshop 会把填充铺满整个画布。
+      ...(vectorFill || vectorStroke
+        ? { vectorMask: { paths: rectBezierPaths(frame), disable: false, invert: false } }
+        : {})
     };
   }
 

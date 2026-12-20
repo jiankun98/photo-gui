@@ -307,7 +307,8 @@ describe('format conversion via UDD', () => {
     expect(validateUddDocument(document).ok).toBe(true);
     const kinds = kindsOf(document);
     expect(kinds).toContain('frame');
-    expect(kinds).toContain('shape');
+    // 矩形现在带真实矢量轮廓（vectorMask），回读为 vector 而非退化的 shape。
+    expect(kinds).toContain('vector');
     expect(kinds).toContain('text');
     expect(kinds).toContain('image');
     expect(collectText(document)).toEqual(['Sketch Convert']);
@@ -531,7 +532,8 @@ describe('format conversion via UDD', () => {
     expect(validateUddDocument(reimported).ok).toBe(true);
     const kinds = kindsOf(reimported);
     expect(kinds).toContain('vector');
-    expect(kinds).toContain('shape');
+    // 矩形现在带真实矢量轮廓，回读为 vector（不再是退化的 shape）。
+    expect(kinds).toContain('vector');
     expect(kinds).toContain('group');
     const collect = (nodes: unknown[], out: Record<string, unknown>[] = []): Record<string, unknown>[] => {
       for (const raw of nodes) {
@@ -919,7 +921,8 @@ describe('.cgpkg -> design formats', () => {
       walk(node as { kind: string; children?: unknown[] });
     }
     expect(kinds).toContain('text');
-    expect(kinds).toContain('shape');
+    // 矩形现在带真实矢量轮廓，回读为 vector（不再是退化的 shape）。
+    expect(kinds).toContain('vector');
   });
 
   it('rasterizes SVG nodes when a rasterizer is supplied', async () => {

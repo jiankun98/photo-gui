@@ -574,7 +574,7 @@ export function App() {
       <input
         ref={fileInputRef}
         type="file"
-        accept=".cgpkg"
+        accept=".cgpkg,.psd,.psb,.sketch,.json"
         hidden
         onChange={(event) => {
           const file = event.target.files?.[0];
