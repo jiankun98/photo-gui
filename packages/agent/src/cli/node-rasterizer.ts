@@ -18,7 +18,7 @@ import { compileScene } from '@canvas-gui/core/compile';
 import { renderBuild, writeBuild } from '@canvas-gui/core/render';
 import type { PackageContents } from '@canvas-gui/core/package/browser';
 import type { Scene, SceneNode } from '@canvas-gui/core/schema';
-import type { RasterizeRequest, SceneRasterizer } from '@canvas-gui/formats-convert';
+import type { PackagePreviewRenderer, RasterizeRequest, SceneRasterizer } from '@canvas-gui/formats-convert';
 
 const CHROMIUM_CANDIDATES = [
   process.env.CG_CHROMIUM_EXECUTABLE,
@@ -85,7 +85,8 @@ export function createNodeRasterizer(options: NodeRasterizerOptions): SceneRaste
     // 只含该节点的临时场景：节点落在原点，画布尺寸=节点尺寸。
     const isolated: SceneNode = {
       ...structuredClone(node),
-      frame: { x: 0, y: 0, width, height }
+      frame: { x: 0, y: 0, width, height },
+      opacity: 1, rotation: 0, blendMode: 'normal', visible: true
     } as SceneNode;
 
     const scene: Scene = {
@@ -100,6 +101,7 @@ export function createNodeRasterizer(options: NodeRasterizerOptions): SceneRaste
         ...structuredClone(contents.scene.root),
         frame: { x: 0, y: 0, width, height },
         style: {},
+        opacity: 1, rotation: 0, blendMode: 'normal', visible: true, clip: null, classes: [],
         children: [isolated]
       }
     };
@@ -133,6 +135,26 @@ export function createNodeRasterizer(options: NodeRasterizerOptions): SceneRaste
         throw new Error(details || 'Chromium did not return a PNG');
       }
       return rendered.png;
+    } finally {
+      await fs.rm(temp, { recursive: true, force: true });
+    }
+  };
+}
+
+/** Render the complete projected scene for the package preview. */
+export function createNodePackagePreviewRenderer(executablePath: string): PackagePreviewRenderer {
+  return async (scene, html) => {
+    const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'cg-package-preview-'));
+    try {
+      const buildDir = path.join(temp, 'build');
+      await writeBuild(buildDir, html);
+      const rendered = await renderBuild({ buildDir, width: scene.canvas.width, height: scene.canvas.height,
+        background: scene.canvas.background, executablePath });
+      if (!rendered.ok || !rendered.png) {
+        throw new Error(rendered.errors.map((error) => error.message).join('; ') || 'Chromium did not return a PNG');
+      }
+      return { preview: rendered.png, report: rendered.report, rendererVersion: rendered.report.renderer.version,
+        chromiumVersion: rendered.report.renderer.chromium };
     } finally {
       await fs.rm(temp, { recursive: true, force: true });
     }

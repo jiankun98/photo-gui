@@ -47,6 +47,7 @@ import {
 import {
   encodePngRgba,
   formatError,
+  parseColor,
   type ImportOptions,
   type ImportResult
 } from '@canvas-gui/formats-shared';
@@ -288,9 +289,12 @@ function parseVectorFill(value: VectorContent | undefined): UddFill | undefined 
     if (colorStops.length === 0) return undefined;
     if (colorStops.length === 1) {
       const color = colorToCss(colorStops[0]!.color);
-      return color ? { type: 'solid', color } : undefined;
+      const opacity = Array.isArray(value.opacityStops) ? value.opacityStops[0]?.opacity : undefined;
+      return color ? { type: 'solid', color, ...(typeof opacity === 'number' ? { opacity: clamp01(opacity) } : {}) } : undefined;
     }
-    const opacityStops = Array.isArray(value.opacityStops) ? value.opacityStops : [];
+    const opacityStops = (Array.isArray(value.opacityStops) ? value.opacityStops : [])
+      .filter((stop) => typeof stop.location === 'number' && typeof stop.opacity === 'number')
+      .slice().sort((a, b) => a.location - b.location);
     const stops = colorStops
       .map((stop, index) => {
         const color = colorToCss(stop.color);
@@ -300,16 +304,32 @@ function parseVectorFill(value: VectorContent | undefined): UddFill | undefined 
           color
         };
       })
-      .filter((stop): stop is { position: number; color: string } => stop !== undefined);
+      .filter((stop): stop is { position: number; color: string } => stop !== undefined)
+      .sort((a, b) => a.position - b.position);
     if (stops.length < 2) return undefined;
+    const positions = [...new Set([...stops.map((stop) => stop.position), ...opacityStops.map((stop) => clamp01(stop.location))])]
+      .sort((a, b) => a - b);
+    const combined = positions.map((position) => {
+      const rightIndex = stops.findIndex((stop) => stop.position >= position);
+      const right = stops[rightIndex < 0 ? stops.length - 1 : rightIndex]!;
+      const left = stops[Math.max(0, rightIndex - 1)] ?? right;
+      const a = parseColor(left.color), b = parseColor(right.color);
+      const t = right.position === left.position ? 0 : clamp01((position - left.position) / (right.position - left.position));
+      const color = a && b ? rgbToCss(a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t) : left.color;
+      const opacityRightIndex = opacityStops.findIndex((stop) => stop.location >= position);
+      const opacityRight = opacityStops[opacityRightIndex < 0 ? opacityStops.length - 1 : opacityRightIndex];
+      const opacityLeft = opacityStops[Math.max(0, opacityRightIndex - 1)] ?? opacityRight;
+      if (!opacityRight || !opacityLeft) return { position, color };
+      const amount = opacityRight.location === opacityLeft.location ? 0 : clamp01((position - opacityLeft.location) / (opacityRight.location - opacityLeft.location));
+      return { position, color, opacity: clamp01(opacityLeft.opacity + (opacityRight.opacity - opacityLeft.opacity) * amount) };
+    });
     const styleValue = (value as { style?: unknown }).style;
     const gradientType =
-      styleValue === 'radial' || styleValue === 'angle' ? 'radial' : 'linear';
+      styleValue === 'radial' ? 'radial' : styleValue === 'angle' ? 'angular' : 'linear';
     return {
       type: 'gradient',
       gradientType,
-      stops,
-      ...(opacityStops.length > 0 ? { opacity: clamp01(opacityStops[0]!.opacity) } : {})
+      stops: combined
     };
   }
   return undefined;

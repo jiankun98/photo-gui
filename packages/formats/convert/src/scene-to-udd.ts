@@ -21,14 +21,16 @@ import {
   createUddDocument,
   type AssetStore,
   type UddDegradationRecord,
+  type UddEffect,
   type UddDocument,
   type UddFill,
   type UddFontAsset,
   type UddImageAsset,
   type UddNode,
+  type UddStroke,
   type UddUnsupportedFeature
 } from '@canvas-gui/document';
-import type { Frame, SceneNode, StyleMap } from '@canvas-gui/core/schema';
+import { toCssPropertyName, type Frame, type SceneNode, type StyleMap } from '@canvas-gui/core/schema';
 
 const STAGE = 'format.cgpkg.import';
 
@@ -79,6 +81,51 @@ function finite(value: unknown, fallback = 0): number {
 
 function clamp01(value: number): number {
   return Math.max(0, Math.min(1, value));
+}
+
+/** Match the same camelCase and kebab-case declarations accepted by the compiler. */
+function normalizeStyle(style: StyleMap | undefined): StyleMap {
+  const normalized: StyleMap = {};
+  for (const [key, value] of Object.entries(style ?? {})) {
+    const css = toCssPropertyName(key);
+    const name = css.startsWith('--') ? css : css.replace(/-([a-z])/g, (_, char: string) => char.toUpperCase());
+    normalized[name] = value;
+  }
+  return normalized;
+}
+
+function resolveStyleVariables(style: StyleMap, inherited: Record<string, string>): { style: StyleMap; variables: Record<string, string> } {
+  const variables = { ...inherited };
+  for (const [key, value] of Object.entries(style)) if (key.startsWith('--')) variables[key] = String(value);
+  const resolved: StyleMap = {};
+  for (const [key, value] of Object.entries(style)) {
+    if (typeof value !== 'string' || key.startsWith('--')) { resolved[key] = value; continue; }
+    let current = value;
+    for (let pass = 0; pass < 12; pass += 1) {
+      const next = current.replace(/var\(\s*(--[\w-]+)\s*(?:,\s*([^()]*))?\)/g,
+        (match, name: string, fallback: string | undefined) => variables[name] ?? fallback?.trim() ?? match);
+      if (next === current) break;
+      current = next;
+    }
+    resolved[key] = current;
+  }
+  return { style: resolved, variables };
+}
+
+function splitCssLayers(value: string): string[] {
+  const layers: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let index = 0; index < value.length; index += 1) {
+    if (value[index] === '(') depth += 1;
+    else if (value[index] === ')') depth -= 1;
+    else if (value[index] === ',' && depth === 0) {
+      layers.push(value.slice(start, index).trim());
+      start = index + 1;
+    }
+  }
+  layers.push(value.slice(start).trim());
+  return layers.filter(Boolean);
 }
 
 function safeId(value: string): string {
@@ -134,7 +181,7 @@ function parseLinearGradient(value: string): UddFill | undefined {
     const stopMatch = /^(.*?)(?:\s+(-?[\d.]+)%)?$/.exec(part.trim());
     if (!stopMatch) return undefined;
     const color = stopMatch[1]!.trim();
-    if (color === '') return undefined;
+    if (!parseColor(color)) return undefined;
     const position = stopMatch[2] !== undefined ? clamp01(Number.parseFloat(stopMatch[2]) / 100) : undefined;
     stops.push({ position: position ?? -1, color });
   }
@@ -182,6 +229,19 @@ function fillsFromStyle(style: StyleMap | undefined): { fills: UddFill[] } | { r
   const fills: UddFill[] = [];
   const background = typeof style?.background === 'string' ? style.background.trim() : '';
   const backgroundColor = typeof style?.backgroundColor === 'string' ? style.backgroundColor.trim() : '';
+  const backgroundImage = typeof style?.backgroundImage === 'string' ? style.backgroundImage.trim() : '';
+  if (backgroundColor && !parseColor(backgroundColor)) return { raster: true, reason: 'unparsable-css-background-color' };
+  if (backgroundImage && backgroundImage !== 'none') {
+    if (splitCssLayers(backgroundImage).length > 1 || /radial-gradient\(|conic-gradient\(|url\(/i.test(backgroundImage)) {
+      return { raster: true, reason: 'unsupported-css-background-image' };
+    }
+    const gradient = parseLinearGradient(backgroundImage);
+    if (!gradient) return { raster: true, reason: 'unparsable-css-background-image' };
+    if (backgroundColor && parseColor(backgroundColor)?.a !== 0) {
+      return { raster: true, reason: 'layered-css-background' };
+    }
+    return { fills: [gradient] };
+  }
 
   if (background !== '') {
     if (parseColor(background)) return { fills: [{ type: 'solid', color: background }] };
@@ -200,6 +260,51 @@ function fillsFromStyle(style: StyleMap | undefined): { fills: UddFill[] } | { r
   return { fills };
 }
 
+function shadowEffects(value: unknown): UddEffect[] | undefined {
+  if (typeof value !== 'string' || value.trim() === '' || value.trim() === 'none') return [];
+  const effects: UddEffect[] = [];
+  for (const layer of splitCssLayers(value)) {
+    const inset = /\binset\b/i.test(layer);
+    let rest = layer.replace(/\binset\b/gi, '').trim();
+    const colorMatch = rest.match(/(?:rgba?\([^)]*\)|#[\da-f]{3,8}\b|\b(?:transparent|black|white)\b)/i);
+    const color = colorMatch?.[0] ?? 'black';
+    if (colorMatch) rest = rest.replace(colorMatch[0], '').trim();
+    const lengths = rest.split(/\s+/);
+    if (lengths.length < 2 || lengths.length > 4 || lengths.some((part) => !/^(?:-?[\d.]+px|0)$/.test(part))) return undefined;
+    const [x = 0, y = 0, blur = 0, spread = 0] = lengths.map((part) => Number.parseFloat(part));
+    if (blur < 0) return undefined;
+    effects.push({ type: inset ? 'inner-shadow' : 'shadow', x, y, blur, spread, color });
+  }
+  return effects;
+}
+
+function strokeFromStyle(style: StyleMap): UddStroke | undefined {
+  let width = parsePx(style.borderWidth);
+  let color = typeof style.borderColor === 'string' ? style.borderColor : undefined;
+  let kind = typeof style.borderStyle === 'string' ? style.borderStyle : 'solid';
+  if (typeof style.border === 'string') {
+    const match = /^(\d*\.?\d+)px\s+(solid|dashed|dotted)\s+(.+)$/i.exec(style.border.trim());
+    if (match) {
+      width ??= Number(match[1]);
+      color ??= match[3];
+      if (style.borderStyle === undefined) kind = match[2]!.toLowerCase();
+    }
+  }
+  if (!width || width < 0 || !color || !parseColor(color) || !['solid', 'dashed', 'dotted'].includes(kind)) return undefined;
+  return { width, color, ...(kind === 'dashed' ? { dash: [width * 3, width * 3] } :
+    kind === 'dotted' ? { dash: [width, width] } : {}) };
+}
+
+function radiusFromStyle(value: unknown): number | [number, number, number, number] | undefined {
+  if (typeof value === 'number') return value >= 0 ? value : undefined;
+  if (typeof value !== 'string') return undefined;
+  const parts = value.trim().split(/\s+/).map(parsePx);
+  if (parts.length < 1 || parts.length > 4 || parts.some((part) => part === undefined || part < 0)) return undefined;
+  const [a, b = a, c = a, d = b] = parts as number[];
+  if (parts.length === 1) return a;
+  return [a!, b!, c!, d!];
+}
+
 function parsePx(value: unknown): number | undefined {
   if (typeof value === 'number' && Number.isFinite(value)) return value;
   if (typeof value !== 'string') return undefined;
@@ -212,6 +317,14 @@ function parseStyleNumber(value: unknown): number | undefined {
   if (typeof value !== 'string') return undefined;
   const parsed = Number.parseFloat(value);
   return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+function textLineHeight(value: unknown, fontSize: unknown): number | undefined {
+  const px = parsePx(value);
+  if (typeof value === 'string' && value.trim().endsWith('px')) return px;
+  const ratio = typeof value === 'number' ? value : typeof value === 'string' && /^\d*\.?\d+$/.test(value.trim()) ? Number(value) : undefined;
+  const size = parsePx(fontSize) ?? 16;
+  return ratio !== undefined && ratio >= 0 ? ratio * size : undefined;
 }
 
 function textAlignOf(value: unknown): 'left' | 'center' | 'right' | 'justify' | undefined {
@@ -282,6 +395,7 @@ export async function importSceneToUdd(
     const names = bytes ? readFontNames(bytes) : undefined;
     const realFamily = preferredFontFamily(names);
     const postScriptName = names?.postScriptName;
+    const storedFont = bytes ? await store.put(bytes, font.mime) : undefined;
     if (names && (realFamily !== font.family || postScriptName)) {
       degraded.push({
         feature: 'font.name-mapping',
@@ -298,6 +412,7 @@ export async function importSceneToUdd(
       weight: font.weight,
       style: font.style === 'italic' ? 'italic' : 'normal',
       mime: font.mime,
+      ...(storedFont ? { sha256: storedFont.sha256, byteLength: storedFont.byteLength } : {}),
       source: 'cgpkg'
     });
   }
@@ -364,6 +479,8 @@ export async function importSceneToUdd(
       opacity: clamp01(finite(node.opacity, 1)),
       visible: node.visible !== false,
       locked: node.locked === true,
+      ...(node.blendMode && node.blendMode !== 'normal' ? { blendMode: node.blendMode } : {}),
+      ...(finite(node.rotation) !== 0 ? { transform: { rotation: finite(node.rotation) } } : {}),
       image: { assetId, fit: 'fill' },
       source: { format: 'cgpkg', nativeId: node.id }
     };
@@ -373,7 +490,8 @@ export async function importSceneToUdd(
     node: SceneNode,
     parentX: number,
     parentY: number,
-    depth: number
+    depth: number,
+    inheritedVariables: Record<string, string> = scene.tokens?.cssVariables ?? {}
   ): Promise<UddNode | undefined> => {
     if (depth > 64) return undefined;
     const frame: Frame = {
@@ -394,13 +512,57 @@ export async function importSceneToUdd(
       source: { format: 'cgpkg' as const, nativeId: node.id }
     };
 
+    const resolvedStyle = resolveStyleVariables(normalizeStyle(node.style), inheritedVariables);
+    const style = resolvedStyle.style;
+    if (Object.values(style).some((value) => typeof value === 'string' && value.includes('var('))) {
+      degraded.push({ feature: 'css.variables', strategy: 'unresolved', nodeId: node.id,
+        message: 'Some CSS variables could not be resolved structurally' });
+    }
+    if (node.classes?.length) {
+      degraded.push({ feature: 'css.classes', strategy: 'unresolved', nodeId: node.id,
+        message: 'CSS classes are not evaluated by the structural converter' });
+    }
+    const recordIgnoredStyles = (supported: readonly string[]): void => {
+      const ignored = Object.keys(style).filter((key) => !key.startsWith('--') && !supported.includes(key));
+      if (ignored.length) degraded.push({ feature: 'css.properties', strategy: 'ignore', nodeId: node.id,
+        message: `CSS properties not mapped for ${node.type}: ${ignored.join(', ')}` });
+    };
+    const shadow = shadowEffects(style.boxShadow);
+    if (shadow === undefined) degraded.push({ feature: 'css.box-shadow', strategy: 'ignore', nodeId: node.id,
+      message: 'The CSS shadow could not be mapped to a native shadow' });
+    const effects = shadow?.length ? { effects: shadow } : {};
+
     if (node.type === 'group') {
       const children: UddNode[] = [];
+      recordIgnoredStyles(['background', 'backgroundColor', 'backgroundImage', 'boxShadow', 'borderRadius', 'border', 'borderWidth', 'borderColor', 'borderStyle']);
+      const background = fillsFromStyle(style);
+      const radius = node.clip?.radius ?? radiusFromStyle(style.borderRadius);
+      const stroke = strokeFromStyle(style);
+      if ('fills' in background && (background.fills.length || stroke)) {
+        children.push({ ...common, id: `${common.id}-background`, kind: 'shape', name: `${common.name} Background`,
+          opacity: 1, transform: undefined, blendMode: undefined, shape: { type: 'rectangle' },
+          ...(background.fills.length ? { fills: background.fills } : {}),
+          ...(radius !== undefined ? { cornerRadius: radius } : {}),
+          ...(stroke ? { strokes: [stroke] } : {}) });
+      } else if ('raster' in background) {
+        const backgroundNode: SceneNode = { ...node, type: 'box', id: `${node.id}-background`,
+          opacity: 1, rotation: 0, blendMode: 'normal', style: { ...style, boxShadow: 'none' } };
+        const raster = options.rasterize ? await registerRaster(backgroundNode, frame, background.reason) : undefined;
+        if (raster) children.push(raster);
+        else {
+          const base = opaqueBaseGradient(style);
+          if (base) children.push({ ...common, id: `${common.id}-background`, kind: 'shape', opacity: 1,
+            transform: undefined, blendMode: undefined, shape: { type: 'rectangle' }, fills: [base] });
+          degraded.push({ feature: 'scene.group-background', strategy: base ? 'base-gradient' : 'drop', nodeId: node.id,
+            message: 'The group background could not be mapped completely' });
+        }
+      }
       for (const child of node.children ?? []) {
-        const converted = await convert(child, frame.x, frame.y, depth + 1);
+        const converted = await convert(child, frame.x, frame.y, depth + 1, resolvedStyle.variables);
         if (converted) children.push(converted);
       }
-      return { ...common, kind: 'group', children };
+      return { ...common, ...effects, kind: 'group', children,
+        ...(node.clip ? { clipsContent: true, cornerRadius: node.clip.radius } : {}) };
     }
 
     if (node.type === 'text') {
@@ -408,7 +570,8 @@ export async function importSceneToUdd(
         // 文字以像素交付：不需要对方安装字体，代价是目标文件里不可再编辑。
         return registerRaster(node, frame, 'text-font-not-embedded');
       }
-      const style = (node.style ?? {}) as StyleMap;
+      recordIgnoredStyles(['fontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'color', 'lineHeight', 'letterSpacing',
+        'textAlign', 'verticalAlign', 'textDecoration', 'textDecorationLine']);
       const font = fontFamilyOf(node, contents, resolvedFontNames);
       const text = typeof (node as { text?: unknown }).text === 'string' ? (node as { text: string }).text : '';
       const runStyle = {
@@ -421,11 +584,11 @@ export async function importSceneToUdd(
             : {}),
         ...(style.fontStyle === 'italic' ? { fontStyle: 'italic' as const } : {}),
         ...(typeof style.color === 'string' ? { color: style.color } : {}),
-        ...(parsePx(style.lineHeight) !== undefined ? { lineHeight: parsePx(style.lineHeight) } : {}),
+        ...(textLineHeight(style.lineHeight, style.fontSize) !== undefined ? { lineHeight: textLineHeight(style.lineHeight, style.fontSize) } : {}),
         ...(parsePx(style.letterSpacing) !== undefined ? { letterSpacing: parsePx(style.letterSpacing) } : {}),
         ...(textAlignOf(style.textAlign) ? { textAlign: textAlignOf(style.textAlign) } : {}),
         ...(verticalAlignOf(style.verticalAlign) ? { verticalAlign: verticalAlignOf(style.verticalAlign) } : {}),
-        ...(textDecorationOf(style.textDecoration) ? { textDecoration: textDecorationOf(style.textDecoration) } : {})
+        ...(textDecorationOf(style.textDecoration ?? style.textDecorationLine) ? { textDecoration: textDecorationOf(style.textDecoration ?? style.textDecorationLine) } : {})
       };
       if (font.family) {
         degraded.push({
@@ -443,6 +606,9 @@ export async function importSceneToUdd(
     }
 
     if (node.type === 'image') {
+      recordIgnoredStyles([]);
+      if (node.fit === 'scale-down') degraded.push({ feature: 'image.fit', strategy: 'contain', nodeId: node.id,
+        message: 'Scene scale-down was mapped to contain' });
       const assetRef = (node as { asset?: string }).asset ?? (node as { image?: { assetId?: string } }).image?.assetId;
       const asset = (scene.assets?.images ?? []).find((item) => item.id === assetRef);
       const data = asset ? contents.files.get(asset.path) : undefined;
@@ -471,16 +637,18 @@ export async function importSceneToUdd(
       return {
         ...common,
         kind: 'image',
-        image: { assetId, fit: 'fill' }
+        image: { assetId, fit: node.fit === 'scale-down' ? 'contain' : node.fit ?? 'cover',
+          ...(node.position ? { position: node.position } : {}) },
+        ...(node.clip ? { cornerRadius: node.clip.radius } : {})
       };
     }
 
     if (node.type === 'box') {
-      const style = (node.style ?? {}) as StyleMap;
+      recordIgnoredStyles(['background', 'backgroundColor', 'backgroundImage', 'boxShadow', 'borderRadius', 'border', 'borderWidth', 'borderColor', 'borderStyle']);
       const parsed = fillsFromStyle(style);
       if ('raster' in parsed) {
         // 复杂背景无法结构化表达：栅格化该节点。
-        const raster = options.rasterize ? await registerRaster(node, frame, parsed.reason) : undefined;
+        const raster = options.rasterize ? await registerRaster({ ...node, style }, frame, parsed.reason) : undefined;
         if (raster) return raster;
         const base = opaqueBaseGradient(style);
         if (base) {
@@ -492,18 +660,24 @@ export async function importSceneToUdd(
           });
           return { ...common, kind: 'shape', shape: { type: 'rectangle' }, fills: [base] };
         }
-        return options.rasterize ? undefined : registerRaster(node, frame, parsed.reason);
+        return options.rasterize ? undefined : registerRaster({ ...node, style }, frame, parsed.reason);
       }
-      const cornerRadius = parseStyleNumber(style.borderRadius);
-      const borderWidth = parsePx(style.borderWidth);
-      const borderColor = typeof style.borderColor === 'string' ? style.borderColor : undefined;
+      const cornerRadius = node.clip?.radius ?? radiusFromStyle(style.borderRadius);
+      const ellipse = !node.clip && typeof style.borderRadius === 'string' && style.borderRadius.trim() === '50%';
+      const stroke = strokeFromStyle(style);
+      if (style.borderRadius !== undefined && cornerRadius === undefined && !ellipse) degraded.push({
+        feature: 'css.border-radius', strategy: 'ignore', nodeId: node.id, message: 'The CSS radius could not be mapped to native corners' });
+      if (!stroke && (style.border !== undefined || style.borderWidth !== undefined || style.borderColor !== undefined)) {
+        degraded.push({ feature: 'css.border', strategy: 'ignore', nodeId: node.id, message: 'The CSS border could not be mapped to a native stroke' });
+      }
       return {
         ...common,
+        ...effects,
         kind: 'shape',
-        shape: { type: 'rectangle' },
+        shape: { type: ellipse ? 'ellipse' : 'rectangle' },
         ...(parsed.fills.length > 0 ? { fills: parsed.fills } : {}),
         ...(cornerRadius !== undefined ? { cornerRadius } : {}),
-        ...(borderWidth && borderColor ? { strokes: [{ color: borderColor, width: borderWidth }] } : {})
+        ...(stroke ? { strokes: [stroke] } : {})
       };
     }
 
@@ -521,9 +695,39 @@ export async function importSceneToUdd(
   };
 
   const rootChildren: UddNode[] = [];
-  for (const child of scene.root.children ?? []) {
-    const converted = await convert(child, 0, 0, 1);
+  const root = scene.root;
+  const hasRootAppearance = Boolean(root.style && Object.keys(root.style).length || root.classes?.length || root.clip ||
+    root.visible === false || (root.opacity !== undefined && root.opacity !== 1) || root.rotation ||
+    (root.blendMode && root.blendMode !== 'normal'));
+  if (hasRootAppearance) {
+    const converted = await convert(root, 0, 0, 0);
     if (converted) rootChildren.push(converted);
+  } else {
+    for (const child of root.children ?? []) {
+      const converted = await convert(child, 0, 0, 1);
+      if (converted) rootChildren.push(converted);
+    }
+  }
+  if (scene.styles?.length) degraded.push({ feature: 'css.stylesheets', strategy: 'unresolved',
+    message: 'External stylesheets are not evaluated by the structural converter' });
+
+  let canvasFills: UddFill[] = [];
+  if (typeof scene.canvas.background === 'string') {
+    const background = fillsFromStyle({ background: scene.canvas.background });
+    if ('fills' in background) canvasFills = background.fills;
+    else {
+      const frame = { x: 0, y: 0, width: scene.canvas.width, height: scene.canvas.height };
+      const canvasBackground: SceneNode = { id: 'canvas-background', type: 'box', frame,
+        style: { background: scene.canvas.background } };
+      const raster = options.rasterize ? await registerRaster(canvasBackground, frame, background.reason) : undefined;
+      if (raster) rootChildren.unshift(raster);
+      else {
+        const base = opaqueBaseGradient(canvasBackground.style);
+        if (base) canvasFills = [base];
+        degraded.push({ feature: 'scene.canvas-background', strategy: base ? 'base-gradient' : 'drop',
+          message: 'The canvas background could not be mapped completely' });
+      }
+    }
   }
 
   const document = createUddDocument({
@@ -551,9 +755,7 @@ export async function importSceneToUdd(
           visible: true,
           locked: false,
           clipsContent: true,
-          ...(typeof scene.canvas.background === 'string'
-            ? { fills: [{ type: 'solid' as const, color: scene.canvas.background }] }
-            : {}),
+          ...(canvasFills.length ? { fills: canvasFills } : {}),
           children: rootChildren,
           source: { format: 'cgpkg' }
         }

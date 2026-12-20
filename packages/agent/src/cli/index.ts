@@ -11,9 +11,9 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { Command } from 'commander';
 import { sha256OfBytes, toErrorShape } from '@canvas-gui/core/schema';
-import { convertDesign, type SceneRasterizer } from '@canvas-gui/formats-convert';
+import { convertDesign, detectDesignFormat, type SceneRasterizer } from '@canvas-gui/formats-convert';
 import { unpackPackage } from '@canvas-gui/core/package/browser';
-import { createNodeRasterizer, resolveChromium } from './node-rasterizer.js';
+import { createNodePackagePreviewRenderer, createNodeRasterizer, resolveChromium } from './node-rasterizer.js';
 import { unpackPackageFile } from '@canvas-gui/core/package';
 import { Project } from '../sdk/project.js';
 
@@ -415,7 +415,7 @@ export function createProgram(io: CliIo = defaultIo): Command {
     .option('--rasterize', 'rasterize SVG/Canvas/complex-CSS nodes when converting .cgpkg (requires Chromium)')
     .option('--execute-canvas-scripts', 'allow running .cgpkg Canvas node scripts while rasterizing (untrusted files: keep off)')
     .option('--rasterize-text', 'rasterize text layers too, so the file displays correctly without installing fonts (text becomes non-editable)')
-    .requiredOption('--to <format>', 'output format: psd | sketch | figma')
+    .requiredOption('--to <format>', 'output format: psd | sketch | figma | cgpkg')
     .option('--output <file>', 'output file path (default: sibling with target extension)')
     .option('--report <file>', 'write JSON conversion report to a file')
     .option('--page <id>', 'UDD page id for PSD output')
@@ -424,10 +424,10 @@ export function createProgram(io: CliIo = defaultIo): Command {
       try {
         const input = path.resolve(options.input);
         const to = String(options.to).toLowerCase();
-        if (to !== 'psd' && to !== 'sketch' && to !== 'figma') {
+        if (to !== 'psd' && to !== 'sketch' && to !== 'figma' && to !== 'cgpkg') {
           process.exitCode = fail(io, {
             code: 'FORMAT_UNSUPPORTED',
-            message: '--to must be psd, sketch or figma',
+            message: '--to must be psd, sketch, figma or cgpkg',
             stage: 'cli'
           });
           return;
@@ -440,6 +440,16 @@ export function createProgram(io: CliIo = defaultIo): Command {
           ? path.resolve(options.output)
           : path.join(path.dirname(input), defaultOutputName);
         let rasterize: SceneRasterizer | undefined;
+        let previewExecutable: string | undefined;
+        if (to === 'cgpkg' && await detectDesignFormat(bytes) !== 'cgpkg') {
+          previewExecutable = await resolveChromium();
+          if (!previewExecutable) {
+            process.exitCode = fail(io, { code: 'CGPKG_RENDERER_REQUIRED',
+              message: 'Exporting .cgpkg requires a Chromium/Chrome/Edge executable', stage: 'cli',
+              suggestion: 'Set CG_CHROMIUM_EXECUTABLE or install Chrome/Edge' });
+            return;
+          }
+        }
         if (options.rasterize && inputName.toLowerCase().endsWith('.cgpkg')) {
           const executablePath = await resolveChromium();
           if (!executablePath) {
@@ -469,6 +479,7 @@ export function createProgram(io: CliIo = defaultIo): Command {
           ...(options.page ? { pageId: String(options.page) } : {}),
           ...(options.frame ? { frameId: String(options.frame) } : {}),
           ...(rasterize ? { rasterize } : {}),
+          ...(previewExecutable ? { renderPreview: createNodePackagePreviewRenderer(previewExecutable) } : {}),
           ...(options.rasterizeText ? { rasterizeText: true } : {})
         });
         if (!result.ok || !result.data) {

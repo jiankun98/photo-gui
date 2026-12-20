@@ -9,6 +9,13 @@ export interface ParsedColor {
   a: number;
 }
 
+const BASIC_CSS_COLORS: Record<string, string> = {
+  aqua: '#00ffff', black: '#000000', blue: '#0000ff', fuchsia: '#ff00ff',
+  gray: '#808080', green: '#008000', lime: '#00ff00', maroon: '#800000',
+  navy: '#000080', olive: '#808000', orange: '#ffa500', purple: '#800080',
+  red: '#ff0000', silver: '#c0c0c0', teal: '#008080', white: '#ffffff', yellow: '#ffff00'
+};
+
 function clampByte(value: number): number {
   return Math.max(0, Math.min(255, Math.round(value)));
 }
@@ -43,7 +50,8 @@ function parseAlpha(raw: string | undefined): number {
 /** Parse #rgb/#rgba/#rrggbb/#rrggbbaa, rgb()/rgba(), transparent and a few named colors. */
 export function parseColor(value: string | undefined): ParsedColor | undefined {
   if (!value) return undefined;
-  const text = value.trim().toLowerCase();
+  const raw = value.trim().toLowerCase();
+  const text = BASIC_CSS_COLORS[raw] ?? raw;
   if (text.length === 0) return undefined;
   if (text === 'transparent') return { r: 0, g: 0, b: 0, a: 0 };
   if (text === 'white') return { r: 255, g: 255, b: 255, a: 1 };

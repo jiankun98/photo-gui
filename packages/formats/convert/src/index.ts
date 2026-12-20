@@ -8,9 +8,12 @@ import { unpackPackage, readPngSize } from '@canvas-gui/core/package/browser';
 import { sha256OfBytes } from '@canvas-gui/core/schema';
 import { importSceneToUdd } from './scene-to-udd.js';
 import type { RasterizeRequest, SceneRasterizer } from './scene-to-udd.js';
+import { exportCgpkg, type PackagePreviewRenderer } from './udd-to-cgpkg.js';
 
 export { importSceneToUdd };
 export type { RasterizeRequest, SceneRasterizer };
+export { exportCgpkg };
+export type { PackagePreview, PackagePreviewRenderer } from './udd-to-cgpkg.js';
 import type {
   UddDegradationRecord,
   UddDocument,
@@ -64,6 +67,7 @@ export interface ImportDesignResult extends ImportResult {
 
 export interface ExportDesignOptions extends ExportOptions {
   to: DesignFormat;
+  renderPreview?: PackagePreviewRenderer;
 }
 
 export interface ConvertOptions {
@@ -79,6 +83,8 @@ export interface ConvertOptions {
   rasterize?: SceneRasterizer;
   /** 文字栅格化（见 ImportDesignOptions.rasterizeText）。 */
   rasterizeText?: boolean;
+  /** Required when exporting a .cgpkg, including its preview PNG. */
+  renderPreview?: PackagePreviewRenderer;
 }
 
 export interface ConvertResult {
@@ -229,6 +235,7 @@ export async function exportDesign(
   if (options.to === 'figma') {
     return exportFigmaBridge(document, { ...options, fileName });
   }
+  if (options.to === 'cgpkg') return exportCgpkg(document, { ...options, fileName });
   return sketchExporter.export(document, { ...options, fileName });
 }
 
@@ -265,10 +272,17 @@ export async function convertDesign(bytes: Uint8Array, options: ConvertOptions):
   const data = imported.data;
   const outputFileName =
     options.outputFileName ?? `${baseName(inputName)}.${defaultExtension(options.to)}`;
+  // Preserve the complete package when no format change is requested.
+  if (from === 'cgpkg' && options.to === 'cgpkg') {
+    return okResult<ConvertResult>({ bytes: bytes.slice(), fileName: outputFileName, mime: data.original.mime,
+      from, to: options.to, document: data.document, original: data.original,
+      warnings: data.warnings, unsupported: [], degraded: [] }, data.warnings);
+  }
   const exported = await exportDesign(data.document, {
     to: options.to,
     fileName: outputFileName,
     assets: data.assets,
+    ...(options.renderPreview ? { renderPreview: options.renderPreview } : {}),
     ...(options.pageId ? { pageId: options.pageId } : {}),
     ...(options.frameId ? { frameId: options.frameId } : {})
   });
@@ -315,11 +329,11 @@ export async function convertDesign(bytes: Uint8Array, options: ConvertOptions):
 }
 
 /** Convenience capability report for supported format pairs. */
-export function conversionCapabilities(): Array<{ from: DesignFormat; to: DesignFormat; supported: boolean }> {
+export function conversionCapabilities(options: { renderPreview?: PackagePreviewRenderer } = {}): Array<{ from: DesignFormat; to: DesignFormat; supported: boolean }> {
   const pairs: Array<{ from: DesignFormat; to: DesignFormat; supported: boolean }> = [];
   for (const from of DESIGN_FORMATS) {
     for (const to of DESIGN_FORMATS) {
-      pairs.push({ from, to, supported: true });
+      pairs.push({ from, to, supported: to !== 'cgpkg' || from === 'cgpkg' || Boolean(options.renderPreview) });
     }
   }
   return pairs;

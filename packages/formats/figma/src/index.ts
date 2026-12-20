@@ -329,7 +329,7 @@ function parseFigmaFills(node: JsonRecord, ctx: ImportCtx, nodeId: string): UddF
     const opacity = clamp01(asNumber(paint.opacity, 1));
     const type = asString(paint.type).toUpperCase();
     if (type === 'SOLID') {
-      const color = figmaColorToCss(paint.color, opacity);
+      const color = figmaColorToCss(paint.color);
       if (!color) continue;
       const fill: Extract<UddFill, { type: 'solid' }> = { type: 'solid', color };
       if (opacity < 0.999) fill.opacity = opacity;
@@ -371,6 +371,7 @@ function parseFigmaFills(node: JsonRecord, ctx: ImportCtx, nodeId: string): UddF
         stops,
         from: handles[0] ?? { x: 0, y: 0.5 },
         to: handles[1] ?? { x: 1, y: 0.5 },
+        ...(handles[2] ? { third: handles[2] } : {}),
         ...(opacity < 0.999 ? { opacity } : {})
       });
     } else if (type === 'IMAGE') {
@@ -503,7 +504,7 @@ function cornerRadiusOf(node: JsonRecord): number | [number, number, number, num
 
 function textStyleFromFigmaNode(node: JsonRecord, base: JsonRecord | undefined): UddTextStyle {
   const style: UddTextStyle = {};
-  const fontName = asRecord(node.fontName);
+  const fontName = asRecord(base?.fontName) ?? asRecord(node.fontName);
   const family =
     asString(base?.fontFamily) ||
     asString(fontName?.family) ||
@@ -520,7 +521,7 @@ function textStyleFromFigmaNode(node: JsonRecord, base: JsonRecord | undefined):
   if (lineHeight) {
     const value = asNumber(lineHeight.value, NaN);
     if (Number.isFinite(value) && value > 0) {
-      style.lineHeight = asString(lineHeight.unit) === 'PERCENT' ? value / 100 : value;
+      style.lineHeight = asString(lineHeight.unit) === 'PERCENT' ? value / 100 * (style.fontSize ?? 16) : value;
     }
   } else {
     const px = asNumber(base?.lineHeightPx, NaN);
@@ -529,7 +530,7 @@ function textStyleFromFigmaNode(node: JsonRecord, base: JsonRecord | undefined):
   const letterSpacing = asRecord(base?.letterSpacing) ?? asRecord(node.letterSpacing);
   if (letterSpacing) {
     const value = asNumber(letterSpacing.value, NaN);
-    if (Number.isFinite(value)) style.letterSpacing = value;
+    if (Number.isFinite(value)) style.letterSpacing = asString(letterSpacing.unit) === 'PERCENT' ? value / 100 * (style.fontSize ?? 16) : value;
   }
   const align = asString(base?.textAlignHorizontal ?? node.textAlignHorizontal).toUpperCase();
   if (align === 'CENTER') style.textAlign = 'center';
@@ -642,7 +643,7 @@ function convertFigmaNode(
     return {
       ...base,
       kind: 'component',
-      component: { symbolId: nativeId || definitionId, componentId: definitionId },
+      component: { symbolId: asString(node.componentKey) || nativeId || definitionId, componentId: definitionId },
       children: childrenOf()
     };
   }
@@ -971,11 +972,12 @@ interface ExportCtx {
 function toFigmaPaint(fill: UddFill, ctx: ExportCtx, nodeId: string): Record<string, unknown> | undefined {
   if (fill.enabled === false) return undefined;
   if (fill.type === 'solid') {
+    const color = cssToFigmaColor(fill.color);
     return {
       type: 'SOLID',
       visible: true,
-      opacity: fill.opacity ?? 1,
-      color: cssToFigmaColor(fill.color)
+      opacity: (fill.opacity ?? 1) * color.a,
+      color: { r: color.r, g: color.g, b: color.b }
     };
   }
   if (fill.type === 'gradient') {
@@ -993,12 +995,12 @@ function toFigmaPaint(fill: UddFill, ctx: ExportCtx, nodeId: string): Record<str
       opacity: fill.opacity ?? 1,
       gradientStops: fill.stops.map((stop) => ({
         position: stop.position,
-        color: cssToFigmaColor(stop.color)
+        color: { ...cssToFigmaColor(stop.color), a: cssToFigmaColor(stop.color).a * (stop.opacity ?? 1) }
       })),
       gradientHandlePositions: [
         { x: from.x, y: from.y },
         { x: to.x, y: to.y },
-        { x: to.x, y: to.y + 1 }
+        fill.third ?? { x: from.x - (to.y - from.y) / 2, y: from.y + (to.x - from.x) / 2 }
       ]
     };
   }
@@ -1048,13 +1050,14 @@ function toFigmaEffects(node: UddNode, ctx: ExportCtx): Record<string, unknown>[
   for (const effect of node.effects ?? []) {
     if (effect.enabled === false) continue;
     if (effect.type === 'shadow' || effect.type === 'inner-shadow') {
+      const color = cssToFigmaColor(effect.color);
       out.push({
         type: effect.type === 'inner-shadow' ? 'INNER_SHADOW' : 'DROP_SHADOW',
         visible: true,
         radius: effect.blur,
         spread: effect.spread ?? 0,
         offset: { x: effect.x, y: effect.y },
-        color: cssToFigmaColor(effect.color),
+        color: { ...color, a: color.a * (effect.opacity ?? 1) },
         opacity: effect.opacity ?? 1,
         blendMode: 'NORMAL'
       });
@@ -1080,7 +1083,10 @@ function figmaTextStyle(style: UddTextStyle | undefined): Record<string, unknown
   const out: Record<string, unknown> = {};
   if (style?.fontFamily) {
     out.fontFamily = style.fontFamily;
-    out.fontName = { family: style.fontFamily, style: style.fontStyle === 'italic' ? 'Italic' : 'Regular' };
+    const weightName = (style.fontWeight ?? 400) >= 700 ? 'Bold' : (style.fontWeight ?? 400) >= 600 ? 'Semi Bold' :
+      (style.fontWeight ?? 400) >= 500 ? 'Medium' : (style.fontWeight ?? 400) <= 300 ? 'Light' : 'Regular';
+    out.fontName = { family: style.fontFamily, style: style.fontStyle === 'italic' ?
+      (weightName === 'Regular' ? 'Italic' : `${weightName} Italic`) : weightName };
   }
   if (style?.fontSize) out.fontSize = style.fontSize;
   if (style?.fontWeight) out.fontWeight = style.fontWeight;
@@ -1226,6 +1232,7 @@ function convertUddNode(
     return {
       ...base,
       type: 'COMPONENT',
+      componentKey: node.component.symbolId ?? node.component.componentId ?? node.id,
       children: (node.children ?? [])
         .map((child) => convertUddNode(child, ctx, node.frame.x, node.frame.y))
         .filter((child): child is Record<string, unknown> => child !== undefined)
@@ -1235,7 +1242,8 @@ function convertUddNode(
     return {
       ...base,
       type: 'INSTANCE',
-      componentId: node.instance.symbolId ?? node.instance.componentId
+      componentId: node.instance.symbolId ?? node.instance.componentId,
+      ...(node.instance.overrides ? { overrides: node.instance.overrides } : {})
     };
   }
   if (node.kind === 'mask') {

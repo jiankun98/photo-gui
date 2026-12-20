@@ -190,7 +190,11 @@ async function parseFills(
       fills.push(entry);
     } else if (fillType === 1) {
       const gradient = parseGradient(fill.gradient);
-      if (gradient) fills.push(gradient);
+      if (gradient) {
+        const opacity = fillOpacityOf(fill);
+        if (opacity < 0.999) gradient.opacity = opacity;
+        fills.push(gradient);
+      }
     } else if (fillType === 4) {
       const imageRef = asString(asRecord(fill.image)?._ref);
       if (!imageRef) continue;
@@ -222,6 +226,8 @@ function parseBorders(style: JsonRecord | undefined): UddStroke[] {
     const positionCode = asNumber(border.position, 0);
     const position = positionCode === 1 ? 'inside' : positionCode === 2 ? 'outside' : 'center';
     const stroke: UddStroke = { color, width: Math.max(0, asNumber(border.thickness, 1)), position };
+    const dash = asArray(asRecord(style?.borderOptions)?.dashPattern).filter((value): value is number => typeof value === 'number' && value >= 0);
+    if (dash.length) stroke.dash = dash;
     const settings = asRecord(border.contextSettings);
     const opacity = clamp01(asNumber(settings?.opacity, 1));
     if (opacity < 0.999) stroke.opacity = opacity;
@@ -788,19 +794,6 @@ async function convertLayer(
     }
     case 'symbolInstance': {
       const symbolId = asString(layer.symbolID);
-      ctx.unsupported.push({
-        feature: 'component.instance',
-        nodeId: id,
-        path: rawRef,
-        message: 'Symbol instance resolution is not implemented in M1; instance is preserved in UDD'
-      });
-      ctx.degraded.push({
-        feature: 'component.instance',
-        strategy: 'preserve-unresolved',
-        message: 'Symbol instance is preserved in UDD but not resolved by M1 Scene projection',
-        nodeId: id,
-        path: rawRef
-      });
       return {
         ...base,
         kind: 'instance',
@@ -1007,6 +1000,14 @@ export async function importSketch(
     ]);
   }
   doc.pages = pages;
+  const checkInstances = (node: UddNode): void => {
+    if (node.kind === 'instance' && (!node.instance.symbolId || !ctx.components.has(node.instance.symbolId))) {
+      ctx.unsupported.push({ feature: 'component.instance', nodeId: node.id, path: node.source?.rawRef,
+        message: 'Symbol master is unavailable in this Sketch document; the instance reference was preserved' });
+    }
+    for (const child of node.children ?? []) checkInstances(child);
+  };
+  for (const page of pages) for (const child of page.children) checkInstances(child);
   doc.assets.images = [...ctx.images.values()];
   doc.components = [...ctx.components.values()];
   doc.compatibility = {

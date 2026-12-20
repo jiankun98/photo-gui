@@ -6,12 +6,14 @@ import { writePsd, type Psd } from 'ag-psd';
 import { compileScene } from '@canvas-gui/core/compile';
 import { renderBuild, writeBuild } from '@canvas-gui/core/render';
 import { readPngSize } from '@canvas-gui/core/package';
+import { unpackPackage } from '@canvas-gui/core/package/browser';
 import type { Result } from '@canvas-gui/core/schema';
 import type { ProjectedScene } from '@canvas-gui/document';
 import { encodePngRgba, writeFormatZip } from '@canvas-gui/formats-shared';
 import { importSketch } from '@canvas-gui/formats-sketch';
 import { importPsd } from '@canvas-gui/formats-psd';
 import { convertDesign } from '@canvas-gui/formats-convert';
+import { createNodePackagePreviewRenderer } from '../packages/agent/src/cli/node-rasterizer.js';
 
 const CANDIDATES = [
   process.env.CG_CHROMIUM_EXECUTABLE,
@@ -208,6 +210,16 @@ afterEach(async () => {
 });
 
 describe('imported formats render through core compiler (e2e)', () => {
+  it('exports a readable cgpkg with a Chromium preview', async () => {
+    if (!chromiumPath) return;
+    const converted = await convertDesign(sketchFixture(), { from: 'sketch', to: 'cgpkg', fileName: 'poc.sketch',
+      renderPreview: createNodePackagePreviewRenderer(chromiumPath) });
+    expect(converted.errors).toEqual([]);
+    const unpacked = unpackPackage(converted.data!.bytes);
+    expect(unpacked.errors).toEqual([]);
+    expect(readPngSize(unpacked.data!.preview)).toEqual({ width: 200, height: 120 });
+  }, 120_000);
+
   it('imports Sketch to UDD, projects and renders deterministically', async () => {
     if (!chromiumPath) {
       console.warn('skipping: no Chromium executable found');

@@ -179,6 +179,7 @@ export function verifyPackageFiles(files: Map<string, Uint8Array>): Result<Packa
 
   // --- referenced files ----------------------------------------------------------
   for (const font of scene.assets?.fonts ?? []) {
+    if (font.source === 'system-fallback') continue;
     const data = files.get(font.path);
     if (!data) {
       errors.push(issue('PACKAGE_ASSET_MISSING', `Font asset "${font.id}" file is missing`, { assetId: font.id, path: font.path }));

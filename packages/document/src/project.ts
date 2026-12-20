@@ -136,13 +136,31 @@ function firstStroke(strokes: UddStroke[] | undefined): UddStroke | undefined {
   return strokes?.find((stroke) => isEnabled(stroke) && stroke.width > 0 && stroke.color);
 }
 
+function colorWithOpacity(color: string, opacity = 1): string {
+  const alpha = Math.max(0, Math.min(1, opacity));
+  if (alpha === 1) return color;
+  const hex = /^#([\da-f]{3,4}|[\da-f]{6}|[\da-f]{8})$/i.exec(color.trim())?.[1];
+  if (hex) {
+    const full = hex.length < 5 ? [...hex].map((digit) => digit + digit).join('') : hex;
+    const channels = [0, 2, 4].map((offset) => Number.parseInt(full.slice(offset, offset + 2), 16));
+    const existing = full.length === 8 ? Number.parseInt(full.slice(6), 16) / 255 : 1;
+    return `rgba(${channels.join(', ')}, ${Number((existing * alpha).toFixed(5))})`;
+  }
+  const rgb = /^rgba?\(([^)]+)\)$/i.exec(color.trim());
+  if (rgb) {
+    const parts = rgb[1]!.split(/[,\s/]+/).filter(Boolean);
+    if (parts.length >= 3) return `rgba(${parts.slice(0, 3).join(', ')}, ${Number(((parts[3] ? Number(parts[3]) : 1) * alpha).toFixed(5))})`;
+  }
+  return `color-mix(in srgb, ${color} ${alpha * 100}%, transparent)`;
+}
+
 function gradientStops(fill: Extract<UddFill, { type: 'gradient' }>): string {
   return fill.stops
     .slice()
     .sort((a, b) => a.position - b.position)
     .map((stop) => {
       const percent = Math.max(0, Math.min(1, stop.position)) * 100;
-      return `${stop.color} ${percent.toFixed(2)}%`;
+      return `${colorWithOpacity(stop.color, (stop.opacity ?? 1) * (fill.opacity ?? 1))} ${percent.toFixed(2)}%`;
     })
     .join(', ');
 }
@@ -166,7 +184,7 @@ function gradientCss(fill: Extract<UddFill, { type: 'gradient' }>): string {
 }
 
 function strokeCss(stroke: UddStroke): string {
-  return `${Math.max(0, stroke.width)}px solid ${stroke.color}`;
+  return `${Math.max(0, stroke.width)}px ${stroke.dash?.length ? 'dashed' : 'solid'} ${colorWithOpacity(stroke.color, stroke.opacity)}`;
 }
 
 function shadowCss(effects: UddNode['effects']): string | undefined {
@@ -178,7 +196,7 @@ function shadowCss(effects: UddNode['effects']): string | undefined {
       const inset = effect.type === 'inner-shadow' ? 'inset ' : '';
       const spread = effect.spread ? ` ${effect.spread}px` : '';
       parts.push(
-        `${inset}${effect.x}px ${effect.y}px ${effect.blur}px${spread} ${effect.color}`
+        `${inset}${effect.x}px ${effect.y}px ${effect.blur}px${spread} ${colorWithOpacity(effect.color, effect.opacity)}`
       );
     }
   }
@@ -386,7 +404,7 @@ function applyBoxFills(
   }
   const fill = fills[0]!;
   if (fill.type === 'solid') {
-    style.backgroundColor = fill.color;
+    style.backgroundColor = colorWithOpacity(fill.color, fill.opacity);
   } else if (fill.type === 'gradient') {
     style.backgroundImage = gradientCss(fill);
   } else if (fill.type === 'image') {
@@ -529,6 +547,17 @@ export async function projectUddToScene(
   const sceneImages: ImageAsset[] = [];
   const imageCache = new Map<string, ImageAsset>();
   const sources = new Map<string, string>();
+  const components = new Map<string, Extract<UddNode, { kind: 'component' }>>();
+  const indexComponents = (node: UddNode): void => {
+    if (node.kind === 'component') {
+      for (const key of [node.id, node.component.componentId, node.component.symbolId, node.source?.nativeId]) {
+        if (key) components.set(key, node);
+      }
+    }
+    for (const child of node.children ?? []) indexComponents(child);
+  };
+  for (const documentPage of doc.pages) for (const child of documentPage.children) indexComponents(child);
+  const activeComponents = new Set<string>();
 
   const imageAssetById = new Map<string, UddImageAsset>();
   for (const asset of doc.assets.images) imageAssetById.set(asset.id, asset);
@@ -732,6 +761,48 @@ export async function projectUddToScene(
       return undefined;
     }
     if (node.kind === 'instance') {
+      const master = components.get(node.instance.symbolId ?? '') ?? components.get(node.instance.componentId ?? '');
+      if (master && !activeComponents.has(master.id) && master.frame.width > 0 && master.frame.height > 0) {
+        const sx = frame.width / master.frame.width, sy = frame.height / master.frame.height;
+        const overrides = Array.isArray(node.instance.overrides?.values) ? node.instance.overrides.values : [];
+        const textOverrides = new Map<string, string>();
+        let ignored = 0;
+        for (const value of overrides) {
+          if (!value || typeof value !== 'object') { ignored += 1; continue; }
+          const entry = value as { overrideName?: unknown; value?: unknown };
+          const match = typeof entry.overrideName === 'string' ? /(?:^|\/)([^/]+)_stringValue$/.exec(entry.overrideName) : null;
+          if (match && typeof entry.value === 'string') textOverrides.set(match[1]!, entry.value);
+          else ignored += 1;
+        }
+        if (node.instance.overrides && !Array.isArray(node.instance.overrides.values) && Object.keys(node.instance.overrides).length) ignored += 1;
+        const expand = (child: UddNode): UddNode => {
+          const nativeId = child.source?.nativeId ?? child.id;
+          const override = textOverrides.get(nativeId) ?? textOverrides.get(child.id);
+          const copy = { ...child, id: `${node.id}-${child.id}`, frame: {
+            x: frame.x + (child.frame.x - master.frame.x) * sx,
+            y: frame.y + (child.frame.y - master.frame.y) * sy,
+            width: child.frame.width * sx, height: child.frame.height * sy
+          }, ...(child.children ? { children: child.children.map(expand) } : {}) } as UddNode;
+          if (copy.kind === 'text' && override !== undefined) {
+            copy.text = { runs: [{ text: override, style: copy.text.runs[0]?.style }] };
+            textOverrides.delete(nativeId); textOverrides.delete(child.id);
+          }
+          return copy;
+        };
+        const children = (master.children ?? []).map(expand);
+        degraded.push({ feature: 'component.instance', strategy: 'expand-component', nodeId: node.id,
+          message: 'Component instance expanded to editable layers in the Scene projection' });
+        if (ignored || textOverrides.size) degraded.push({ feature: 'component.overrides', strategy: 'partial', nodeId: node.id,
+          message: 'Some component overrides could not be applied' });
+        if (sx !== 1 || sy !== 1) degraded.push({ feature: 'component.scale', strategy: 'approximate', nodeId: node.id,
+          message: 'Instance bounds were scaled; typography and effects retain their master values' });
+        activeComponents.add(master.id);
+        try {
+          return await convertNode({ ...node, kind: 'group', children }, parentAbsX, parentAbsY);
+        } finally {
+          activeComponents.delete(master.id);
+        }
+      }
       warnings.push({
         code: 'UDD_PROJECT_INSTANCE_UNRESOLVED',
         stage: STAGE,
@@ -919,7 +990,8 @@ export async function projectUddToScene(
         style.fontSize = textStyle.fontSize ?? 16;
         style.fontWeight = textStyle.fontWeight ?? resolved.asset.weight;
         if (textStyle.fontStyle) style.fontStyle = textStyle.fontStyle;
-        if (textStyle.lineHeight !== undefined) style.lineHeight = textStyle.lineHeight;
+        if (textStyle.lineHeight !== undefined) style.lineHeight = typeof textStyle.lineHeight === 'number'
+          ? `${textStyle.lineHeight}px` : textStyle.lineHeight;
         if (textStyle.letterSpacing !== undefined) style.letterSpacing = textStyle.letterSpacing;
         if (textStyle.textAlign) style.textAlign = textStyle.textAlign;
         if (textStyle.verticalAlign) style.verticalAlign = textStyle.verticalAlign;
@@ -1021,23 +1093,30 @@ export async function projectUddToScene(
 
   let background = '#ffffff';
   const artboardFills = (artboard?.fills ?? []).filter(isEnabled);
+  if (artboardFills.length > 1) degraded.push({ feature: 'canvas.fills', strategy: 'first-fill-only',
+    nodeId: artboard?.id, message: 'Only the first artboard fill is projected into Scene' });
   if (artboardFills.length > 0) {
     const fill = artboardFills[0]!;
-    if (fill.type === 'solid') background = fill.color;
+    if (fill.type === 'solid') background = colorWithOpacity(fill.color, fill.opacity);
     else if (fill.type === 'gradient') background = gradientCss(fill);
     else {
-      degraded.push({
-        feature: 'canvas.image-fill',
-        strategy: 'solid-fallback',
-        message: 'Image-filled artboard background degraded to white',
-        nodeId: artboard?.id
-      });
-      warnings.push({
-        code: 'UDD_PROJECT_CANVAS_IMAGE_FILL_DEGRADED',
-        stage: STAGE,
-        message: 'Image-filled artboard background degraded to white',
-        nodeId: artboard?.id
-      });
+      const registered = registerImage(fill.assetId);
+      const source = imageAssetById.get(fill.assetId);
+      const stored = source && options.assets ? await options.assets.get(source.sha256) : undefined;
+      if (registered && stored) {
+        outputAssets.set(registered.path, stored.bytes);
+        background = 'transparent';
+        rootChildren.unshift({ id: safeId(`background-${artboard?.id ?? 'page'}`), type: 'image', name: 'Artboard background',
+          frame: { x: 0, y: 0, width: canvasWidth, height: canvasHeight }, asset: registered.id,
+          fit: fill.fit === 'tile' ? 'cover' : fill.fit ?? 'cover', opacity: fill.opacity ?? 1 });
+        if (fill.fit === 'tile') degraded.push({ feature: 'canvas.image-fit', strategy: 'cover', nodeId: artboard?.id,
+          message: 'Tiled artboard image was projected using cover' });
+      } else {
+        degraded.push({ feature: 'canvas.image-fill', strategy: 'solid-fallback',
+          message: 'Artboard image bytes are unavailable; background fell back to white', nodeId: artboard?.id });
+        warnings.push({ code: 'UDD_PROJECT_CANVAS_IMAGE_FILL_MISSING', stage: STAGE,
+          message: 'Artboard image bytes are unavailable', nodeId: artboard?.id });
+      }
     }
   } else if (page.backgroundColor) {
     background = page.backgroundColor;

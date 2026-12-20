@@ -29,6 +29,7 @@ import {
 import {
   formatError,
   parseColor,
+  normalizeSvgPath,
   writeFormatZip,
   type Diagnostic,
   type ExportOptions,
@@ -173,11 +174,11 @@ async function mapFills(
       const stops = fill.stops
         .slice()
         .sort((a, b) => a.position - b.position)
-        .map((stop) => ({
-          _class: 'gradientStop',
-          position: stop.position,
-          color: colorJsonOrFallback(stop.color, ctx, 'fill.gradient.color', node.id)
-        }));
+        .map((stop) => {
+          const color = colorJsonOrFallback(stop.color, ctx, 'fill.gradient.color', node.id);
+          return { _class: 'gradientStop', position: stop.position,
+            color: { ...color, alpha: Number(color.alpha ?? 1) * (stop.opacity ?? 1) } };
+        });
       const from = fill.from ?? { x: 0, y: 0 };
       const to = fill.to ?? { x: 1, y: 1 };
       out.push({
@@ -341,7 +342,7 @@ async function buildStyle(node: UddNode, ctx: ExportCtx): Promise<Record<string,
     borderOptions: {
       _class: 'borderOptions',
       isEnabled: true,
-      dashPattern: [],
+      dashPattern: node.strokes?.find((stroke) => stroke.enabled !== false && stroke.dash?.length)?.dash ?? [],
       lineCapStyle: 0,
       lineJoinStyle: 0
     },
@@ -423,7 +424,9 @@ interface ParsedSubpath {
 }
 
 function parseSvgPath(d: string): ParsedSubpath[] | undefined {
-  const tokens = d.match(/[a-zA-Z]|[-+]?(?:\d*\.\d+|\d+\.?)(?:[eE][-+]?\d+)?/g);
+  const normalized = normalizeSvgPath(d);
+  if (!normalized) return undefined;
+  const tokens = normalized.match(/[a-zA-Z]|[-+]?(?:\d*\.\d+|\d+\.?)(?:[eE][-+]?\d+)?/g);
   if (!tokens) return [];
   const paths: ParsedSubpath[] = [];
   let current: ParsedSubpath | undefined;

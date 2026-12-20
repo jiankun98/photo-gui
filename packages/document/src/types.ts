@@ -60,6 +60,8 @@ export interface UddGradientFill {
   stops: UddGradientStop[];
   from?: { x: number; y: number };
   to?: { x: number; y: number };
+  /** Third gradient control point, used to preserve non-uniform transforms. */
+  third?: { x: number; y: number };
   opacity?: number;
   enabled?: boolean;
 }

@@ -41,6 +41,7 @@ import {
 import {
   decodePngRgba,
   formatError,
+  normalizeSvgPath,
   parseColor,
   type Diagnostic,
   type ExportOptions,
@@ -201,7 +202,7 @@ function vectorFillFromUdd(fills: UddFill[] | undefined): VectorContent | undefi
       .map((stop) => {
         const color = parseColor(stop.color);
         return {
-          opacity: (fill.opacity ?? 1) * (color?.a ?? 1),
+          opacity: (fill.opacity ?? 1) * (stop.opacity ?? 1) * (color?.a ?? 1),
           location: stop.position,
           midpoint: 0.5
         };
@@ -212,7 +213,7 @@ function vectorFillFromUdd(fills: UddFill[] | undefined): VectorContent | undefi
       smoothness: 1,
       colorStops: stops,
       opacityStops,
-      style: fill.gradientType === 'radial' ? 'radial' : 'linear'
+      style: fill.gradientType === 'radial' ? 'radial' : fill.gradientType === 'angular' ? 'angle' : 'linear'
     } as VectorContent;
   }
   return undefined;
@@ -357,7 +358,9 @@ interface LocalSubpath {
 }
 
 function parseSvgPathPoints(d: string): LocalSubpath[] | undefined {
-  const tokens = d.match(/[a-zA-Z]|[-+]?(?:\d*\.\d+|\d+\.?)(?:[eE][-+]?\d+)?/g);
+  const normalized = normalizeSvgPath(d);
+  if (!normalized) return undefined;
+  const tokens = normalized.match(/[a-zA-Z]|[-+]?(?:\d*\.\d+|\d+\.?)(?:[eE][-+]?\d+)?/g);
   if (!tokens) return [];
   const paths: LocalSubpath[] = [];
   let current: LocalSubpath | undefined;

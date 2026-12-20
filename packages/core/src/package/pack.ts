@@ -46,6 +46,8 @@ export function sceneCapabilities(scene: Scene): string[] {
 
 function assertReferencesResolve(scene: Scene, input: PackInput): void {
   for (const font of scene.assets?.fonts ?? []) {
+    // System fallback fonts are named references and have no embedded file.
+    if (font.source === 'system-fallback') continue;
     if (!input.assets.has(font.path)) {
       throw cgError('PACKAGE_ASSET_MISSING', STAGE, `Font asset "${font.id}" file "${font.path}" is missing`, {
         assetId: font.id,

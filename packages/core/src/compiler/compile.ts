@@ -192,10 +192,12 @@ export function compileScene(
 
   const emitText = (node: TextNode): string => {
     const style: StyleMap = { ...(node.style ?? {}) };
-    style.fontFamily = ensureFontAlias(
-      typeof style.fontFamily === 'string' ? style.fontFamily : undefined,
-      node.fontAsset
-    );
+    const font = scene.assets?.fonts?.find((asset) => asset.id === node.fontAsset);
+    if (font?.source === 'system-fallback') {
+      style.fontFamily = typeof style.fontFamily === 'string' ? style.fontFamily : `"${font.family}", sans-serif`;
+    } else {
+      style.fontFamily = ensureFontAlias(typeof style.fontFamily === 'string' ? style.fontFamily : undefined, node.fontAsset);
+    }
     const vertical = typeof style.verticalAlign === 'string' ? style.verticalAlign : 'top';
     const alignItems = vertical === 'center' ? 'center' : vertical === 'bottom' ? 'flex-end' : 'flex-start';
     emitWrapperRule(node, [`display:flex`, `align-items:${alignItems}`], style);
@@ -360,7 +362,7 @@ export function compileScene(
       deviceScaleFactor: scene.canvas.deviceScaleFactor ?? 1
     },
     tokens: scene.tokens?.cssVariables ?? {},
-    fonts: fonts.map((font) => ({ id: font.id, family: fontAliasOf(font.id) })),
+    fonts: fonts.filter((font) => font.source !== 'system-fallback').map((font) => ({ id: font.id, family: fontAliasOf(font.id) })),
     images: (scene.assets?.images ?? []).map((image) => ({ id: image.id, src: assetSrc(image.path) })),
     canvases: canvasNodes.map((node) => ({
       id: node.id,

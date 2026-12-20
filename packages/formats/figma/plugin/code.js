@@ -30,16 +30,37 @@ function sniffMime(bytes) {
   return 'image/png';
 }
 
+// Figma stores the transform from node coordinates into gradient coordinates.
+function gradientHandlesFromTransform(matrix) {
+  const fallback = [{ x: 0, y: 0.5 }, { x: 1, y: 0.5 }, { x: 0, y: 1 }];
+  if (!Array.isArray(matrix) || !Array.isArray(matrix[0]) || !Array.isArray(matrix[1])) return fallback;
+  const [a, c, tx] = matrix[0];
+  const [b, d, ty] = matrix[1];
+  const det = a * d - b * c;
+  if (!Number.isFinite(det) || Math.abs(det) < 1e-9) return fallback;
+  return [[0, 0.5], [1, 0.5], [0, 1]].map(([x, y]) => ({
+    x: (d * (x - tx) - c * (y - ty)) / det,
+    y: (-b * (x - tx) + a * (y - ty)) / det
+  }));
+}
+
+function gradientTransformFromHandles(handles) {
+  if (!Array.isArray(handles) || handles.length < 2) return [[1, 0, 0], [0, 1, 0]];
+  const [p, q] = handles;
+  const r = handles[2] || { x: p.x - (q.y - p.y) / 2, y: p.y + (q.x - p.x) / 2 };
+  const ux = q.x - p.x, uy = q.y - p.y, vx = r.x - p.x, vy = r.y - p.y;
+  const det = ux * vy - uy * vx;
+  if (!Number.isFinite(det) || Math.abs(det) < 1e-9) return [[1, 0, 0], [0, 1, 0]];
+  const a = vy / det, c = -vx / det, b = -uy / (2 * det), d = ux / (2 * det);
+  return [[a, c, -a * p.x - c * p.y], [b, d, 0.5 - b * p.x - d * p.y]];
+}
+
 function serializePaint(paint) {
   const out = { type: paint.type, visible: paint.visible !== false, opacity: paint.opacity === undefined ? 1 : paint.opacity };
   if (paint.type === 'SOLID') out.color = paint.color;
   if (paint.type && paint.type.indexOf('GRADIENT_') === 0) {
     out.gradientStops = (paint.gradientStops || []).map((stop) => ({ position: stop.position, color: stop.color }));
-    out.gradientHandlePositions = [
-      { x: 0, y: 0.5 },
-      { x: 1, y: 0.5 },
-      { x: 0, y: 1 }
-    ];
+    out.gradientHandlePositions = gradientHandlesFromTransform(paint.gradientTransform);
   }
   if (paint.type === 'IMAGE' && paint.imageHash) {
     out.imageHash = paint.imageHash;
@@ -117,6 +138,17 @@ async function serializeNode(node, images, depth) {
     if (node.letterSpacing) style.letterSpacing = node.letterSpacing;
     if (typeof node.textDecoration === 'string') style.textDecoration = node.textDecoration;
     out.style = style;
+    if (typeof node.getStyledTextSegments === 'function') {
+      try {
+        const segments = node.getStyledTextSegments(['fontName', 'fontSize', 'textDecoration', 'letterSpacing', 'lineHeight', 'fills']);
+        out.styledTextSegments = segments.map((segment) => ({
+          characters: segment.characters,
+          style: { fontName: segment.fontName, fontSize: segment.fontSize, textDecoration: segment.textDecoration,
+            letterSpacing: segment.letterSpacing, lineHeight: segment.lineHeight },
+          fills: (segment.fills || []).map(serializePaint)
+        }));
+      } catch (error) { /* retain the base text style */ }
+    }
   }
   if (node.type === 'VECTOR' && Array.isArray(node.vectorPaths)) {
     out.vectorPaths = node.vectorPaths.map((path) => ({ windingRule: path.windingRule, data: path.data }));
@@ -166,11 +198,12 @@ function convertPaint(paint, imageMap) {
   if (!paint) return undefined;
   const out = { type: paint.type, visible: paint.visible !== false, opacity: paint.opacity === undefined ? 1 : paint.opacity };
   if (paint.type === 'SOLID') {
-    out.color = toFigmaColor(paint.color);
+    const color = toFigmaColor(paint.color);
+    out.color = { r: color.r, g: color.g, b: color.b };
+    out.opacity *= color.a;
   } else if (paint.type && paint.type.indexOf('GRADIENT_') === 0) {
     out.gradientStops = (paint.gradientStops || []).map((stop) => ({ position: stop.position, color: toFigmaColor(stop.color) }));
-    out.gradientTransform = { matrix: [[1, 0, 0], [0, 1, 0]] };
-    out.gradientTransform = [[1, 0, 0], [0, 1, 0]];
+    out.gradientTransform = gradientTransformFromHandles(paint.gradientHandlePositions);
   } else if (paint.type === 'IMAGE') {
     const hash = imageMap[paint.imageHash];
     if (!hash) return undefined;
@@ -235,7 +268,31 @@ function applyPaints(node, data, imageMap) {
   }
 }
 
-async function createFigmaNode(data, parent, imageMap, warnings) {
+async function applyTextRanges(node, data, imageMap, warnings) {
+  let start = 0;
+  for (const segment of data.styledTextSegments || []) {
+    const end = start + (segment.characters || '').length;
+    if (end > start && end <= node.characters.length) {
+      const range = segment.style || {};
+      try {
+        if (range.fontName) {
+          await figma.loadFontAsync(range.fontName);
+          node.setRangeFontName(start, end, range.fontName);
+        }
+        if (typeof range.fontSize === 'number') node.setRangeFontSize(start, end, range.fontSize);
+        if (range.textDecoration) node.setRangeTextDecoration(start, end, range.textDecoration);
+        if (range.letterSpacing) node.setRangeLetterSpacing(start, end, range.letterSpacing);
+        if (range.lineHeight) node.setRangeLineHeight(start, end, range.lineHeight);
+        if (Array.isArray(segment.fills)) node.setRangeFills(start, end, segment.fills.map((paint) => convertPaint(paint, imageMap)).filter(Boolean));
+      } catch (error) {
+        warnings.push('Text range could not be fully applied in "' + (data.name || data.id) + '".');
+      }
+    }
+    start = end;
+  }
+}
+
+async function createFigmaNode(data, parent, imageMap, warnings, context) {
   if (!data || !data.type) return undefined;
   let node;
   const type = String(data.type).toUpperCase();
@@ -277,25 +334,28 @@ async function createFigmaNode(data, parent, imageMap, warnings) {
   } else if (type === 'TEXT') {
     node = figma.createText();
     parent.appendChild(node);
-    const style = data.style || {};
-    const fontName = style.fontName || { family: 'Inter', style: 'Regular' };
+    const style = data.style || data;
+    let fontName = style.fontName || { family: 'Inter', style: 'Regular' };
     try {
       await figma.loadFontAsync(fontName);
     } catch (error) {
-      await figma.loadFontAsync({ family: 'Inter', style: 'Regular' });
+      warnings.push('Font "' + fontName.family + ' ' + fontName.style + '" unavailable; using Inter Regular.');
+      fontName = { family: 'Inter', style: 'Regular' };
+      await figma.loadFontAsync(fontName);
     }
     node.fontName = fontName;
     if (typeof style.fontSize === 'number') node.fontSize = style.fontSize;
     if (style.textAlignHorizontal) node.textAlignHorizontal = style.textAlignHorizontal;
     if (typeof style.letterSpacing === 'object' && style.letterSpacing) node.letterSpacing = style.letterSpacing;
     if (typeof style.lineHeight === 'object' && style.lineHeight) node.lineHeight = style.lineHeight;
+    if (typeof style.textDecoration === 'string') node.textDecoration = style.textDecoration;
     node.characters = data.characters || '';
   } else if (type === 'INSTANCE') {
-    warnings.push('Instance node "' + (data.name || data.id) + '" imported as frame placeholder; Figma cannot create cross-file instances from bridge JSON.');
     node = figma.createFrame();
     parent.appendChild(node);
     node.fills = [];
     node.resize(Math.max(1, data.width || 1), Math.max(1, data.height || 1));
+    context.instances.push({ data, placeholder: node, parent });
   } else {
     warnings.push('Unsupported node type "' + type + '" skipped.');
     return undefined;
@@ -305,15 +365,44 @@ async function createFigmaNode(data, parent, imageMap, warnings) {
   }
   applyCommon(node, data);
   applyPaints(node, data, imageMap);
+  if (type === 'COMPONENT' || type === 'COMPONENT_SET') {
+    if (data.id) context.components[data.id] = node;
+    if (data.componentKey) context.components[data.componentKey] = node;
+  }
+  if (type === 'TEXT') await applyTextRanges(node, data, imageMap, warnings);
   if (data.isMask === true) {
     try { node.isMask = true; } catch (error) { /* ignore */ }
   }
   if (Array.isArray(data.children)) {
     for (const child of data.children) {
-      await createFigmaNode(child, node, imageMap, warnings);
+      await createFigmaNode(child, node, imageMap, warnings, context);
     }
   }
   return node;
+}
+
+function resolveLocalInstances(context, warnings) {
+  for (const entry of context.instances) {
+    const { data, placeholder, parent } = entry;
+    const component = context.components[data.componentId];
+    if (!component) {
+      warnings.push('Instance "' + (data.name || data.id) + '" has no local component; a frame placeholder was kept.');
+      continue;
+    }
+    try {
+      const index = parent.children.indexOf(placeholder);
+      const instance = component.createInstance();
+      if (index >= 0) parent.insertChild(index, instance); else parent.appendChild(instance);
+      if (data.width && data.height) instance.resize(Math.max(1, data.width), Math.max(1, data.height));
+      applyCommon(instance, data);
+      placeholder.remove();
+      if (data.overrides && Object.keys(data.overrides).length) {
+        warnings.push('Overrides for instance "' + (data.name || data.id) + '" were not applied.');
+      }
+    } catch (error) {
+      warnings.push('Instance "' + (data.name || data.id) + '" could not be resolved.');
+    }
+  }
 }
 
 async function handleImport(payload) {
@@ -343,21 +432,26 @@ async function handleImport(payload) {
   }
   const document = payload.document || {};
   const canvases = document.type === 'CANVAS' ? [document] : (document.children || []).filter((child) => child && String(child.type).toUpperCase() === 'CANVAS');
-  const canvas = canvases[0];
-  if (!canvas) {
+  if (!canvases.length) {
     figma.ui.postMessage({ type: 'error', message: 'Bridge JSON contains no CANVAS page.' });
     return;
   }
-  const parent = figma.currentPage;
+  const context = { components: Object.create(null), instances: [] };
   let created = 0;
-  for (const child of canvas.children || []) {
-    const node = await createFigmaNode(child, parent, imageMap, warnings);
-    if (node) created++;
+  for (let index = 0; index < canvases.length; index++) {
+    const canvas = canvases[index];
+    const parent = index === 0 ? figma.currentPage : figma.createPage();
+    if (index > 0 && canvas.name) parent.name = canvas.name;
+    for (const child of canvas.children || []) {
+      const node = await createFigmaNode(child, parent, imageMap, warnings, context);
+      if (node) created++;
+    }
   }
-  figma.viewport.scrollAndZoomIntoView(parent.children);
+  resolveLocalInstances(context, warnings);
+  if (figma.currentPage.children.length) figma.viewport.scrollAndZoomIntoView(figma.currentPage.children);
   const imageKeys = Object.keys(images).length;
   const summary =
-    'Imported ' + created + ' top-level node(s).\n' +
+    'Imported ' + created + ' top-level node(s) across ' + canvases.length + ' page(s).\n' +
     'Images registered: ' + Object.keys(imageMap).length + '/' + imageKeys +
     (imageFailures > 0 ? ' (' + imageFailures + ' failed)' : '') + '.';
   figma.ui.postMessage({
