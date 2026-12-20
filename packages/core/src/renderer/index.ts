@@ -304,7 +304,9 @@ export async function renderBuild(input: RenderInput): Promise<RenderResult> {
       type: 'png',
       clip: { x: 0, y: 0, width: input.width, height: input.height },
       animations: 'disabled',
-      caret: 'hide'
+      caret: 'hide',
+      // 只有显式要求透明背景时才保留 alpha；否则 Playwright 会把透明区域填成白色。
+      ...(input.background === 'transparent' ? { omitBackground: true } : {})
     });
     report.timings.screenshot = Date.now() - shotStarted;
 

@@ -1,0 +1,490 @@
+/**
+ * Scene（`.cgpkg`）→ UDD 导入适配器。
+ *
+ * `.cgpkg` 是本项目自己的包格式，转换编排此前只接受 PSD/Sketch/Figma，
+ * 这里补上"自家格式 → 统一文档模型"这一环，使 cgpkg 也能导出为设计格式。
+ *
+ * 映射原则：
+ *   - 能结构化表达的一律结构化（文字保持可编辑、矩形保持矢量、组保持层级）；
+ *   - 表达不了的（SVG 装饰、Canvas 程序化绘制、多层叠加的 CSS 渐变）通过
+ *     `rasterize` 钩子栅格化为图片图层，并记录降级——不静默丢失；
+ *   - 没有任何输入脚本被本模块执行；Canvas/SVG 的栅格化由调用方决定是否执行。
+ *
+ * 纯函数、浏览器/Worker 安全：不做文件 IO，不访问 DOM。
+ */
+
+import { failResult, okResult, type CgErrorShape, type Result } from '@canvas-gui/core/schema';
+import { readPngSize, type PackageContents } from '@canvas-gui/core/package/browser';
+import {
+  MemoryAssetStore,
+  createUddDocument,
+  type AssetStore,
+  type UddDegradationRecord,
+  type UddDocument,
+  type UddFill,
+  type UddFontAsset,
+  type UddImageAsset,
+  type UddNode,
+  type UddUnsupportedFeature
+} from '@canvas-gui/document';
+import type { Frame, SceneNode, StyleMap } from '@canvas-gui/core/schema';
+
+const STAGE = 'format.cgpkg.import';
+
+/** 单个节点的栅格化请求：调用方返回 PNG 字节，或 undefined 表示放弃。 */
+export interface RasterizeRequest {
+  node: SceneNode;
+  /** 节点在页面中的绝对框。 */
+  frame: Frame;
+  width: number;
+  height: number;
+}
+
+export type SceneRasterizer = (
+  request: RasterizeRequest
+) => Promise<Uint8Array | undefined>;
+
+export interface ImportSceneOptions {
+  fileName: string;
+  sha256: string;
+  byteLength: number;
+  store?: AssetStore;
+  /**
+   * 栅格化钩子。缺省时无法结构化的节点会被记为不支持并跳过（不产出图层），
+   * 这样浏览器/Worker 等没有渲染后端的环境也不会假装转换成功。
+   */
+  rasterize?: SceneRasterizer;
+}
+
+export interface ImportSceneResult {
+  document: UddDocument;
+  assets: AssetStore;
+  unsupported: UddUnsupportedFeature[];
+  degraded: UddDegradationRecord[];
+  warnings: CgErrorShape[];
+}
+
+function finite(value: unknown, fallback = 0): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+}
+
+function clamp01(value: number): number {
+  return Math.max(0, Math.min(1, value));
+}
+
+function safeId(value: string): string {
+  const cleaned = value.replace(/[^A-Za-z0-9_-]/g, '-').replace(/^-+|-+$/g, '');
+  return cleaned.length > 0 ? cleaned : 'node';
+}
+
+/** 解析 `linear-gradient(<angle>, <stop>, ...)`，仅支持单层线性渐变。 */
+function parseLinearGradient(value: string): UddFill | undefined {
+  const match = /linear-gradient\(([\s\S]*)\)\s*$/.exec(value.trim());
+  if (!match) return undefined;
+  const body = match[1]!;
+  // 顶层逗号切分（括号内的逗号属于颜色函数）。
+  const parts: string[] = [];
+  let depth = 0;
+  let current = '';
+  for (const char of body) {
+    if (char === '(') depth += 1;
+    if (char === ')') depth -= 1;
+    if (char === ',' && depth === 0) {
+      parts.push(current.trim());
+      current = '';
+      continue;
+    }
+    current += char;
+  }
+  if (current.trim() !== '') parts.push(current.trim());
+  if (parts.length < 2) return undefined;
+
+  let angle = 180;
+  let stopParts = parts;
+  const first = parts[0]!;
+  if (/^-?[\d.]+deg$/.test(first)) {
+    angle = Number.parseFloat(first);
+    stopParts = parts.slice(1);
+  } else if (first === 'to bottom') {
+    angle = 180;
+    stopParts = parts.slice(1);
+  } else if (first === 'to top') {
+    angle = 0;
+    stopParts = parts.slice(1);
+  } else if (first === 'to right') {
+    angle = 90;
+    stopParts = parts.slice(1);
+  } else if (first === 'to left') {
+    angle = 270;
+    stopParts = parts.slice(1);
+  }
+  if (stopParts.length < 2) return undefined;
+
+  const stops: { position: number; color: string }[] = [];
+  for (const part of stopParts) {
+    const stopMatch = /^(.*?)(?:\s+(-?[\d.]+)%)?$/.exec(part.trim());
+    if (!stopMatch) return undefined;
+    const color = stopMatch[1]!.trim();
+    if (color === '') return undefined;
+    const position = stopMatch[2] !== undefined ? clamp01(Number.parseFloat(stopMatch[2]) / 100) : undefined;
+    stops.push({ position: position ?? -1, color });
+  }
+  // 补齐缺省位置：首尾固定 0/1，中间均分。
+  if (stops[0]!.position < 0) stops[0]!.position = 0;
+  if (stops[stops.length - 1]!.position < 0) stops[stops.length - 1]!.position = 1;
+  for (let i = 1; i < stops.length - 1; i += 1) {
+    if (stops[i]!.position < 0) stops[i]!.position = i / (stops.length - 1);
+  }
+  // CSS 角度（0deg 朝上、顺时针）转成 from/to 方向向量。
+  const rad = ((angle - 90) * Math.PI) / 180;
+  const dx = Math.cos(rad) / 2;
+  const dy = Math.sin(rad) / 2;
+  return {
+    type: 'gradient',
+    gradientType: 'linear',
+    from: { x: 0.5 - dx, y: 0.5 - dy },
+    to: { x: 0.5 + dx, y: 0.5 + dy },
+    stops
+  };
+}
+
+/** 判断 style 能否结构化表达为填充；不能则需要栅格化。 */
+function fillsFromStyle(style: StyleMap | undefined): { fills: UddFill[] } | { raster: true; reason: string } {
+  const fills: UddFill[] = [];
+  const background = typeof style?.background === 'string' ? style.background.trim() : '';
+  const backgroundColor = typeof style?.backgroundColor === 'string' ? style.backgroundColor.trim() : '';
+
+  if (background !== '') {
+    // 多层渐变、径向渐变、url() 图片都无法映射到单个 PSD 填充。
+    const gradientCount = (background.match(/-gradient\(/g) ?? []).length;
+    if (gradientCount > 1) return { raster: true, reason: 'stacked-css-gradients' };
+    if (/radial-gradient\(|conic-gradient\(|url\(/i.test(background)) {
+      return { raster: true, reason: 'unsupported-css-background' };
+    }
+    const gradient = parseLinearGradient(background);
+    if (!gradient) return { raster: true, reason: 'unparsable-css-background' };
+    fills.push(gradient);
+  }
+  if (backgroundColor !== '') fills.push({ type: 'solid', color: backgroundColor });
+  if (fills.length === 0) return { fills: [] };
+  return { fills };
+}
+
+function parsePx(value: unknown): number | undefined {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value !== 'string') return undefined;
+  const match = /^(-?[\d.]+)px$/.exec(value.trim());
+  return match ? Number.parseFloat(match[1]!) : undefined;
+}
+
+function parseStyleNumber(value: unknown): number | undefined {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value !== 'string') return undefined;
+  const parsed = Number.parseFloat(value);
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+function textAlignOf(value: unknown): 'left' | 'center' | 'right' | 'justify' | undefined {
+  if (value === 'left' || value === 'center' || value === 'right' || value === 'justify') return value;
+  return undefined;
+}
+
+function verticalAlignOf(value: unknown): 'top' | 'center' | 'bottom' | undefined {
+  if (value === 'top' || value === 'center' || value === 'bottom') return value;
+  return undefined;
+}
+
+function textDecorationOf(value: unknown): 'none' | 'underline' | 'line-through' | undefined {
+  if (typeof value !== 'string') return undefined;
+  if (value.includes('underline')) return 'underline';
+  if (value.includes('line-through')) return 'line-through';
+  return undefined;
+}
+
+/** `.cgpkg` 的 text 节点用 `fontAsset` 引用字体；UDD 需要真实族名。 */
+function fontFamilyOf(node: SceneNode, contents: PackageContents): { family?: string; weight?: number } {
+  const fontAssetId = (node as { fontAsset?: string }).fontAsset;
+  if (!fontAssetId) return {};
+  const asset = (contents.scene.assets?.fonts ?? []).find((font) => font.id === fontAssetId);
+  if (!asset) return {};
+  return { family: asset.family, weight: asset.weight };
+}
+
+export async function importSceneToUdd(
+  contents: PackageContents,
+  options: ImportSceneOptions
+): Promise<Result<ImportSceneResult>> {
+  const scene = contents.scene;
+  if (!scene || !scene.root) {
+    return failResult([
+      { code: 'CGPKG_SCENE_MISSING', message: 'Package has no scene root', stage: STAGE }
+    ]);
+  }
+
+  const store = options.store ?? new MemoryAssetStore();
+  const unsupported: UddUnsupportedFeature[] = [];
+  const degraded: UddDegradationRecord[] = [];
+  const warnings: CgErrorShape[] = [];
+  const imageAssets = new Map<string, UddImageAsset>();
+  const fontAssets = new Map<string, UddFontAsset>();
+
+  // 字体：只登记族名，PSD 文本层无法内嵌字体字节，Photoshop 需安装同名字体。
+  for (const font of scene.assets?.fonts ?? []) {
+    fontAssets.set(font.id, {
+      id: font.id,
+      family: font.family,
+      weight: font.weight,
+      style: font.style === 'italic' ? 'italic' : 'normal',
+      mime: font.mime,
+      source: 'cgpkg'
+    });
+  }
+
+  const registerRaster = async (
+    node: SceneNode,
+    frame: Frame,
+    reason: string
+  ): Promise<UddNode | undefined> => {
+    if (!options.rasterize) {
+      unsupported.push({
+        feature: `scene.${node.type}`,
+        nodeId: node.id,
+        message: `Node "${node.name ?? node.id}" (${node.type}) needs rasterization but no rasterizer was provided`
+      });
+      return undefined;
+    }
+    const width = Math.max(1, Math.round(frame.width));
+    const height = Math.max(1, Math.round(frame.height));
+    let png: Uint8Array | undefined;
+    try {
+      png = await options.rasterize({ node, frame, width, height });
+    } catch (error) {
+      unsupported.push({
+        feature: `scene.${node.type}`,
+        nodeId: node.id,
+        message: `Rasterizing "${node.name ?? node.id}" failed: ${(error as Error).message}`
+      });
+      return undefined;
+    }
+    if (!png || png.byteLength === 0) {
+      unsupported.push({
+        feature: `scene.${node.type}`,
+        nodeId: node.id,
+        message: `Rasterizing "${node.name ?? node.id}" produced no bytes`
+      });
+      return undefined;
+    }
+    const size = readPngSize(png);
+    const stored = await store.put(png, 'image/png');
+    const assetId = `img-${stored.sha256.slice(0, 12)}`;
+    if (!imageAssets.has(assetId)) {
+      imageAssets.set(assetId, {
+        id: assetId,
+        name: node.name ?? node.id,
+        mime: 'image/png',
+        sha256: stored.sha256,
+        byteLength: stored.byteLength,
+        ...(size ? { width: size.width, height: size.height } : {}),
+        source: `cgpkg-raster:${reason}`
+      });
+    }
+    degraded.push({
+      feature: `scene.${node.type}`,
+      strategy: 'rasterize',
+      message: `Node "${node.name ?? node.id}" was rasterized (${reason}); it is no longer editable in the target format`,
+      nodeId: node.id
+    });
+    return {
+      id: safeId(node.id),
+      kind: 'image',
+      name: node.name ?? node.id,
+      frame: { x: frame.x, y: frame.y, width, height },
+      opacity: clamp01(finite(node.opacity, 1)),
+      visible: node.visible !== false,
+      locked: node.locked === true,
+      image: { assetId, fit: 'fill' },
+      source: { format: 'cgpkg', nativeId: node.id }
+    };
+  };
+
+  const convert = async (
+    node: SceneNode,
+    parentX: number,
+    parentY: number,
+    depth: number
+  ): Promise<UddNode | undefined> => {
+    if (depth > 64) return undefined;
+    const frame: Frame = {
+      x: parentX + finite(node.frame?.x),
+      y: parentY + finite(node.frame?.y),
+      width: Math.max(0, finite(node.frame?.width)),
+      height: Math.max(0, finite(node.frame?.height))
+    };
+    const common = {
+      id: safeId(node.id),
+      name: node.name ?? node.id,
+      frame,
+      opacity: clamp01(finite(node.opacity, 1)),
+      visible: node.visible !== false,
+      locked: node.locked === true,
+      ...(node.blendMode && node.blendMode !== 'normal' ? { blendMode: node.blendMode } : {}),
+      ...(finite(node.rotation, 0) !== 0 ? { transform: { rotation: finite(node.rotation, 0) } } : {}),
+      source: { format: 'cgpkg' as const, nativeId: node.id }
+    };
+
+    if (node.type === 'group') {
+      const children: UddNode[] = [];
+      for (const child of node.children ?? []) {
+        const converted = await convert(child, frame.x, frame.y, depth + 1);
+        if (converted) children.push(converted);
+      }
+      return { ...common, kind: 'group', children };
+    }
+
+    if (node.type === 'text') {
+      const style = (node.style ?? {}) as StyleMap;
+      const font = fontFamilyOf(node, contents);
+      const text = typeof (node as { text?: unknown }).text === 'string' ? (node as { text: string }).text : '';
+      const runStyle = {
+        ...(font.family ? { fontFamily: font.family } : {}),
+        ...(parseStyleNumber(style.fontSize) !== undefined ? { fontSize: parseStyleNumber(style.fontSize) } : {}),
+        ...(parseStyleNumber(style.fontWeight) !== undefined
+          ? { fontWeight: parseStyleNumber(style.fontWeight) }
+          : font.weight !== undefined
+            ? { fontWeight: font.weight }
+            : {}),
+        ...(style.fontStyle === 'italic' ? { fontStyle: 'italic' as const } : {}),
+        ...(typeof style.color === 'string' ? { color: style.color } : {}),
+        ...(parsePx(style.lineHeight) !== undefined ? { lineHeight: parsePx(style.lineHeight) } : {}),
+        ...(parsePx(style.letterSpacing) !== undefined ? { letterSpacing: parsePx(style.letterSpacing) } : {}),
+        ...(textAlignOf(style.textAlign) ? { textAlign: textAlignOf(style.textAlign) } : {}),
+        ...(verticalAlignOf(style.verticalAlign) ? { verticalAlign: verticalAlignOf(style.verticalAlign) } : {}),
+        ...(textDecorationOf(style.textDecoration) ? { textDecoration: textDecorationOf(style.textDecoration) } : {})
+      };
+      if (font.family) {
+        degraded.push({
+          feature: 'font.not-embedded',
+          strategy: 'family-name-only',
+          message: `Text "${node.name ?? node.id}" references font "${font.family}"; PSD text layers cannot embed font bytes, so the font must be installed to render identically`,
+          nodeId: node.id
+        });
+      }
+      return {
+        ...common,
+        kind: 'text',
+        text: { runs: [{ text, style: runStyle }] }
+      };
+    }
+
+    if (node.type === 'image') {
+      const assetRef = (node as { asset?: string }).asset ?? (node as { image?: { assetId?: string } }).image?.assetId;
+      const asset = (scene.assets?.images ?? []).find((item) => item.id === assetRef);
+      const data = asset ? contents.files.get(asset.path) : undefined;
+      if (!asset || !data) {
+        unsupported.push({
+          feature: 'scene.image',
+          nodeId: node.id,
+          message: `Image node "${node.name ?? node.id}" references missing asset "${String(assetRef)}"`
+        });
+        return undefined;
+      }
+      const stored = await store.put(data, asset.mime);
+      const assetId = `img-${stored.sha256.slice(0, 12)}`;
+      if (!imageAssets.has(assetId)) {
+        imageAssets.set(assetId, {
+          id: assetId,
+          name: asset.id,
+          mime: asset.mime,
+          sha256: stored.sha256,
+          byteLength: stored.byteLength,
+          width: asset.width,
+          height: asset.height,
+          source: 'cgpkg'
+        });
+      }
+      return {
+        ...common,
+        kind: 'image',
+        image: { assetId, fit: 'fill' }
+      };
+    }
+
+    if (node.type === 'box') {
+      const style = (node.style ?? {}) as StyleMap;
+      const parsed = fillsFromStyle(style);
+      if ('raster' in parsed) {
+        // 复杂背景无法结构化表达：栅格化该节点。
+        return registerRaster(node, frame, parsed.reason);
+      }
+      const cornerRadius = parseStyleNumber(style.borderRadius);
+      const borderWidth = parsePx(style.borderWidth);
+      const borderColor = typeof style.borderColor === 'string' ? style.borderColor : undefined;
+      return {
+        ...common,
+        kind: 'shape',
+        shape: { type: 'rectangle' },
+        ...(parsed.fills.length > 0 ? { fills: parsed.fills } : {}),
+        ...(cornerRadius !== undefined ? { cornerRadius } : {}),
+        ...(borderWidth && borderColor ? { strokes: [{ color: borderColor, width: borderWidth }] } : {})
+      };
+    }
+
+    if (node.type === 'svg' || node.type === 'canvas') {
+      return registerRaster(node, frame, node.type === 'svg' ? 'svg-source' : 'canvas-script');
+    }
+
+    const unknown = node as { type?: string; id?: string };
+    unsupported.push({
+      feature: `scene.${String(unknown.type)}`,
+      nodeId: unknown.id,
+      message: `Scene node type "${String(unknown.type)}" has no UDD mapping`
+    });
+    return undefined;
+  };
+
+  const rootChildren: UddNode[] = [];
+  for (const child of scene.root.children ?? []) {
+    const converted = await convert(child, 0, 0, 1);
+    if (converted) rootChildren.push(converted);
+  }
+
+  const document = createUddDocument({
+    format: 'cgpkg',
+    fileName: options.fileName,
+    mime: 'application/vnd.canvas-gui.package',
+    sha256: options.sha256,
+    byteLength: options.byteLength,
+    importer: '@canvas-gui/formats-convert/scene',
+    importerVersion: '0.1.0',
+    level: 'C'
+  });
+
+  document.pages = [
+    {
+      id: 'page-1',
+      name: 'Page 1',
+      children: [
+        {
+          id: 'artboard',
+          kind: 'frame',
+          name: options.fileName,
+          frame: { x: 0, y: 0, width: scene.canvas.width, height: scene.canvas.height },
+          opacity: 1,
+          visible: true,
+          locked: false,
+          clipsContent: true,
+          ...(typeof scene.canvas.background === 'string'
+            ? { fills: [{ type: 'solid' as const, color: scene.canvas.background }] }
+            : {}),
+          children: rootChildren,
+          source: { format: 'cgpkg' }
+        }
+      ]
+    }
+  ];
+  document.assets.images = [...imageAssets.values()];
+  document.assets.fonts = [...fontAssets.values()];
+  document.compatibility.unsupported = unsupported;
+
+  return okResult({ document, assets: store, unsupported, degraded, warnings });
+}

@@ -4,6 +4,13 @@
  */
 
 import { failResult, okResult, type CgErrorShape, type Result } from '@canvas-gui/core/schema';
+import { unpackPackage, readPngSize } from '@canvas-gui/core/package/browser';
+import { sha256OfBytes } from '@canvas-gui/core/schema';
+import { importSceneToUdd } from './scene-to-udd.js';
+import type { RasterizeRequest, SceneRasterizer } from './scene-to-udd.js';
+
+export { importSceneToUdd };
+export type { RasterizeRequest, SceneRasterizer };
 import type {
   UddDegradationRecord,
   UddDocument,
@@ -39,12 +46,14 @@ import {
 export const FORMAT_CONVERT_VERSION = '0.1.0';
 const STAGE = 'format.convert';
 
-export type DesignFormat = 'psd' | 'sketch' | 'figma';
-export const DESIGN_FORMATS: readonly DesignFormat[] = ['psd', 'sketch', 'figma'];
+export type DesignFormat = 'psd' | 'sketch' | 'figma' | 'cgpkg';
+export const DESIGN_FORMATS: readonly DesignFormat[] = ['psd', 'sketch', 'figma', 'cgpkg'];
 
 export interface ImportDesignOptions extends ImportOptions {
   from?: DesignFormat;
   store?: AssetStore;
+  /** `.cgpkg` 导入用：把无法结构化的节点（SVG/Canvas/复杂 CSS）栅格化为 PNG 图层。 */
+  rasterize?: SceneRasterizer;
 }
 
 export interface ImportDesignResult extends ImportResult {
@@ -64,6 +73,8 @@ export interface ConvertOptions {
   limits?: Partial<FormatLimits>;
   pageId?: string;
   frameId?: string;
+  /** `.cgpkg` 导入用栅格化钩子（见 ImportDesignOptions.rasterize）。 */
+  rasterize?: SceneRasterizer;
 }
 
 export interface ConvertResult {
@@ -82,6 +93,7 @@ export interface ConvertResult {
 function defaultExtension(format: DesignFormat): string {
   if (format === 'psd') return 'psd';
   if (format === 'sketch') return 'sketch';
+  if (format === 'cgpkg') return 'cgpkg';
   return 'figma.json';
 }
 
@@ -97,7 +109,28 @@ export async function detectDesignFormat(bytes: Uint8Array): Promise<DesignForma
   if (await detectPsd(bytes)) return 'psd';
   if (await detectSketch(bytes)) return 'sketch';
   if (await detectFigma(bytes)) return 'figma';
+  if (detectCgpkg(bytes)) return 'cgpkg';
   return undefined;
+}
+
+/**
+ * `.cgpkg` 是 ZIP 容器，首个条目为 `manifest.json`。
+ *
+ * 只看文件头里的条目名（不做解压）：包内容是 deflate 压缩的，
+ * `canvas-gui` 字样在压缩数据里，文本嗅探会漏判。
+ */
+function detectCgpkg(bytes: Uint8Array): boolean {
+  if (bytes.byteLength < 4 || bytes[0] !== 0x50 || bytes[1] !== 0x4b || bytes[2] !== 0x03 || bytes[3] !== 0x04) {
+    return false;
+  }
+  // 第一个 local file header 的文件名紧跟在 30 字节固定头之后。
+  if (bytes.byteLength < 30) return false;
+  const nameLength = bytes[26]! | (bytes[27]! << 8);
+  if (nameLength === 0 || bytes.byteLength < 30 + nameLength) return false;
+  const name = new TextDecoder('utf-8').decode(bytes.subarray(30, 30 + nameLength));
+  if (name !== 'manifest.json') return false;
+  // Sketch 也是 ZIP，但首条目是 document.json / meta.json，不会命中这里。
+  return true;
 }
 
 /** Import PSD/PSB or Sketch bytes into a validated UDD document. */
@@ -120,6 +153,43 @@ export async function importDesign(
   }
   const store = options.store ?? new MemoryAssetStore();
   const fileName = options.fileName ?? `input.${defaultExtension(format)}`;
+  if (format === 'cgpkg') {
+    const unpacked = unpackPackage(bytes);
+    if (!unpacked.ok || !unpacked.data) {
+      return failResult<ImportDesignResult>(unpacked.errors, unpacked.warnings);
+    }
+    const sceneImported = await importSceneToUdd(unpacked.data, {
+      fileName,
+      sha256: sha256OfBytes(bytes),
+      byteLength: bytes.byteLength,
+      store,
+      ...(options.rasterize ? { rasterize: options.rasterize } : {})
+    });
+    if (!sceneImported.ok || !sceneImported.data) {
+      return failResult<ImportDesignResult>(sceneImported.errors, sceneImported.warnings);
+    }
+    const data = sceneImported.data;
+    const originalSha = sha256OfBytes(bytes);
+    const original = await store.put(bytes, 'application/vnd.canvas-gui.package');
+    return okResult<ImportDesignResult>(
+      {
+        format,
+        document: data.document,
+        assets: data.assets,
+        original: {
+          fileName,
+          mime: 'application/vnd.canvas-gui.package',
+          sha256: originalSha,
+          byteLength: bytes.byteLength,
+          ref: original.sha256
+        },
+        unsupported: data.unsupported,
+        degraded: data.degraded,
+        warnings: data.warnings
+      },
+      data.warnings
+    );
+  }
   const imported =
     format === 'psd'
       ? await importPsd(bytes, { ...options, fileName, store })
@@ -180,7 +250,8 @@ export async function convertDesign(bytes: Uint8Array, options: ConvertOptions):
     from,
     fileName: inputName,
     store,
-    ...(options.limits ? { limits: options.limits } : {})
+    ...(options.limits ? { limits: options.limits } : {}),
+    ...(options.rasterize ? { rasterize: options.rasterize } : {})
   });
   if (!imported.ok || !imported.data) {
     return failResult<ConvertResult>(imported.errors, imported.warnings);

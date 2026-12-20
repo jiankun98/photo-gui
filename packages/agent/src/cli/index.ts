@@ -11,7 +11,9 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { Command } from 'commander';
 import { sha256OfBytes, toErrorShape } from '@canvas-gui/core/schema';
-import { convertDesign } from '@canvas-gui/formats-convert';
+import { convertDesign, type SceneRasterizer } from '@canvas-gui/formats-convert';
+import { unpackPackage } from '@canvas-gui/core/package/browser';
+import { createNodeRasterizer, resolveChromium } from './node-rasterizer.js';
 import { unpackPackageFile } from '@canvas-gui/core/package';
 import { Project } from '../sdk/project.js';
 
@@ -409,7 +411,9 @@ export function createProgram(io: CliIo = defaultIo): Command {
   program
     .command('convert')
     .description('convert PSD/PSB, Sketch and Figma bridge JSON via UDD with a structured degradation report')
-    .requiredOption('--input <file>', 'input .psd/.psb/.sketch/.figma.json file')
+    .requiredOption('--input <file>', 'input .psd/.psb/.sketch/.figma.json/.cgpkg file')
+    .option('--rasterize', 'rasterize SVG/Canvas/complex-CSS nodes when converting .cgpkg (requires Chromium)')
+    .option('--execute-canvas-scripts', 'allow running .cgpkg Canvas node scripts while rasterizing (untrusted files: keep off)')
     .requiredOption('--to <format>', 'output format: psd | sketch | figma')
     .option('--output <file>', 'output file path (default: sibling with target extension)')
     .option('--report <file>', 'write JSON conversion report to a file')
@@ -434,12 +438,36 @@ export function createProgram(io: CliIo = defaultIo): Command {
         const output = options.output
           ? path.resolve(options.output)
           : path.join(path.dirname(input), defaultOutputName);
+        let rasterize: SceneRasterizer | undefined;
+        if (options.rasterize && inputName.toLowerCase().endsWith('.cgpkg')) {
+          const executablePath = await resolveChromium();
+          if (!executablePath) {
+            process.exitCode = fail(io, {
+              code: 'RASTERIZE_NO_CHROMIUM',
+              message: '--rasterize needs a Chromium/Chrome/Edge executable',
+              stage: 'cli',
+              suggestion: 'Set CG_CHROMIUM_EXECUTABLE or install Chrome/Edge'
+            });
+            return;
+          }
+          const unpacked = unpackPackage(bytes);
+          if (!unpacked.ok || !unpacked.data) {
+            process.exitCode = fail(io, unpacked.errors[0] ?? { code: 'CGPKG_UNPACK_FAILED', message: 'Cannot unpack .cgpkg', stage: 'cli' });
+            return;
+          }
+          rasterize = createNodeRasterizer({
+            contents: unpacked.data,
+            executablePath,
+            executeCanvasScripts: options.executeCanvasScripts === true
+          });
+        }
         const result = await convertDesign(bytes, {
           to,
           fileName: inputName,
           outputFileName: path.basename(output),
           ...(options.page ? { pageId: String(options.page) } : {}),
-          ...(options.frame ? { frameId: String(options.frame) } : {})
+          ...(options.frame ? { frameId: String(options.frame) } : {}),
+          ...(rasterize ? { rasterize } : {})
         });
         if (!result.ok || !result.data) {
           process.exitCode = fail(io, result.errors[0] ?? { code: 'CONVERT_FAILED', message: 'Conversion failed', stage: 'cli' });

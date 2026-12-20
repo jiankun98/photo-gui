@@ -13,6 +13,9 @@ import {
 import { detectSketch, importSketch, exportSketch } from '@canvas-gui/formats-sketch';
 import { detectPsd, importPsd, exportPsd } from '@canvas-gui/formats-psd';
 import { convertDesign, detectDesignFormat } from '@canvas-gui/formats-convert';
+import { packPackage } from '@canvas-gui/core/package';
+import { sha256OfBytes, sha256OfText } from '@canvas-gui/core/schema';
+import { sha256OfText } from '@canvas-gui/core/schema';
 import { createProgram } from '@canvas-gui/agent/cli';
 
 function rgbaPixels(
@@ -821,5 +824,122 @@ describe('format conversion via UDD', () => {
     const missingAssets = await exportSketch(imported.data!.document, { fileName: 'missing.sketch' });
     expect(missingAssets.ok).toBe(false);
     expect(missingAssets.errors[0]?.code).toBe('SKETCH_EXPORT_ASSETS_REQUIRED');
+  });
+});
+
+describe('.cgpkg -> design formats', () => {
+  const FONT_BYTES = new Uint8Array([0, 1, 2, 3]);
+  const DECO_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 90"><circle cx="60" cy="45" r="20" fill="#ff3366"/></svg>';
+  function cgpkgFixture(): Uint8Array {
+    const scene = {
+      format: 'canvas-gui.scene',
+      schemaVersion: 1,
+      revision: 1,
+      canvas: { width: 120, height: 90, unit: 'px', colorSpace: 'srgb', background: '#101828', deviceScaleFactor: 1 },
+      root: {
+        id: 'root',
+        type: 'group',
+        frame: { x: 0, y: 0, width: 120, height: 90 },
+        style: {},
+        children: [
+          {
+            id: 'panel',
+            type: 'box',
+            name: 'Panel',
+            frame: { x: 10, y: 10, width: 60, height: 40 },
+            style: { backgroundColor: '#3366ff', borderRadius: '8px' }
+          },
+          {
+            id: 'title',
+            type: 'text',
+            name: 'Title',
+            frame: { x: 12, y: 14, width: 56, height: 20 },
+            fontAsset: 'font-1',
+            text: 'Hello',
+            style: { color: '#ffffff', fontSize: 14, fontWeight: 700, textAlign: 'center' }
+          },
+          {
+            id: 'deco',
+            type: 'svg',
+            name: 'Deco',
+            frame: { x: 0, y: 0, width: 120, height: 90 },
+            fit: 'contain',
+            source: { path: 'nodes/deco.svg', sha256: sha256OfText(DECO_SVG) },
+            style: {}
+          }
+        ]
+      },
+      assets: {
+        fonts: [
+          { id: 'font-1', path: 'assets/fonts/font-1.ttf', family: 'Test Sans', weight: 400, style: 'normal', mime: 'font/ttf', sha256: sha256OfBytes(FONT_BYTES), license: 'test', source: 'test' }
+        ],
+        images: []
+      },
+      tokens: { cssVariables: {} },
+      styles: []
+    } as never;
+
+    const sources = new Map<string, string>([['nodes/deco.svg', DECO_SVG]]);
+    const assets = new Map<string, Uint8Array>([['assets/fonts/font-1.ttf', FONT_BYTES]]);
+
+    return packPackage({
+      scene,
+      sources,
+      assets,
+      preview: encodePngRgba(120, 90, new Uint8Array(120 * 90 * 4).fill(255))!,
+      compiledHtml: '<!DOCTYPE html><html><body></body></html>',
+      renderReport: { ok: true },
+      versions: { compiler: '0.1.0', renderer: '0.1.0' },
+      createdAt: '2026-12-20T00:00:00.000Z'
+    }).bytes;
+  }
+
+  it('detects .cgpkg and keeps text editable and boxes vector in PSD output', async () => {
+    const bytes = cgpkgFixture();
+    expect(await detectDesignFormat(bytes)).toBe('cgpkg');
+
+    // 不提供 rasterize：SVG 节点应被记为不支持，而不是静默产出空图层。
+    const converted = await convertDesign(bytes, { to: 'psd', fileName: 'design.cgpkg' });
+    expect(converted.ok).toBe(true);
+    const data = converted.data!;
+    expect(data.from).toBe('cgpkg');
+    expect(data.unsupported.some((item) => item.feature === 'scene.svg')).toBe(true);
+    // 文字必须保持可编辑（不是栅格化）。
+    expect(data.degraded.some((item) => item.feature === 'font.not-embedded')).toBe(true);
+
+    const reimported = await importPsd(data.bytes, { fileName: 'out.psd' });
+    expect(reimported.ok).toBe(true);
+    const kinds: string[] = [];
+    const walk = (node: { kind: string; children?: unknown[] }): void => {
+      kinds.push(node.kind);
+      for (const child of (node.children ?? []) as { kind: string; children?: unknown[] }[]) walk(child);
+    };
+    for (const node of reimported.data!.document.pages[0]!.children) {
+      walk(node as { kind: string; children?: unknown[] });
+    }
+    expect(kinds).toContain('text');
+    expect(kinds).toContain('shape');
+  });
+
+  it('rasterizes SVG nodes when a rasterizer is supplied', async () => {
+    const bytes = cgpkgFixture();
+    const png = encodePngRgba(4, 3, new Uint8Array(4 * 3 * 4).fill(128))!;
+    let requested = 0;
+    const converted = await convertDesign(bytes, {
+      to: 'psd',
+      fileName: 'design.cgpkg',
+      rasterize: async (request) => {
+        requested += 1;
+        expect(request.node.id).toBe('deco');
+        expect(request.width).toBe(120);
+        expect(request.height).toBe(90);
+        return png;
+      }
+    });
+    expect(converted.ok).toBe(true);
+    expect(requested).toBe(1);
+    const data = converted.data!;
+    expect(data.unsupported.some((item) => item.feature === 'scene.svg')).toBe(false);
+    expect(data.degraded.some((item) => item.feature === 'scene.svg' && item.strategy === 'rasterize')).toBe(true);
   });
 });
