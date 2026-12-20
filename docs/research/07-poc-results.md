@@ -6,7 +6,7 @@
 ## 1. 本轮实际验证命令与总览
 
 - `npx tsc -b --pretty false`：通过。
-- `npx vitest run`：**18 个测试文件、186 项测试全部通过**。
+- `npx vitest run`：**18 个测试文件、190 项测试全部通过**。
 - 新增 e2e：`tests/formats-render.e2e.test.ts` 通过 PSD/Sketch → UDD → Scene → 编译器 → 无头 Chromium 渲染，并验证 Sketch 连续两次渲染 SHA-256 一致。
 - 新增可重跑脚本：
   - `node scripts/verify-real-samples.mjs`：下载官方样本、校验 SHA-256、执行链式 CLI 转换并输出 `summary.json`。
@@ -58,7 +58,18 @@
 
 **可复现性**：`scripts/verify-real-samples.mjs` 会下载上述样本、校验 SHA-256、执行 PSD → Sketch → PSD 链式 CLI 转换与 Figma bridge 导出，并把每个产物回读验证，结果写入 `summary.json`。
 
-> 已知限制：当前开发环境的网络策略屏蔽 `raw.githubusercontent.com`（仅 npm registry 可达），因此本机运行该脚本会记录 `network-error` 并跳过样本；在可访问 GitHub 的环境或已缓存样本的目录（`--offline`）中可完整重跑。**本轮未在受限环境外重跑该脚本**，链式转换结论来自 `tests/convert.test.ts` 与下文 2.4 的示例文件验证。
+**实测结果**（经 `CG_HTTPS_PROXY` 走本地代理，2026-12-20）：
+
+| 样本 | SHA-256 | 转换结果 |
+|---|---|---|
+| `test.psd` | 一致 | 4/4 成功（sketch / psd / figma / 链式回转） |
+| `text-test.psd` | 一致 | 4/4 成功 |
+| `multiple-strokes-test.psd` | 一致 | 4/4 成功 |
+| `with-assistants.sketch` | 一致 | 1/2 成功，1 项**预期内拒绝** |
+
+`with-assistants.sketch` 页面为空、无画布尺寸，导出 PSD 被 `PSD_EXPORT_EMPTY_CANVAS` 合理拒绝——这是正确行为，脚本已将其标记为 `expectedRejection` 而非缺陷。
+
+> 环境说明：直接访问 `raw.githubusercontent.com` 会被网络策略拦截，脚本改用 curl 并支持 `CG_HTTPS_PROXY` / `HTTPS_PROXY`；无可用代理时记录 `network-error` 并跳过样本，可用 `--offline` 配合已缓存样本重跑。
 
 ### 2.4 示例文件六路径转换（`examples/sample-poster.psd`）
 
@@ -141,21 +152,44 @@
 
 ```text
 Test Files  18 passed (18)
-Tests       186 passed (186)
+Tests       190 passed (190)
 ```
 
 测试覆盖：
 
-- `tests/document.test.ts` (9)：UDD 校验/迁移、AssetStore 限制、Scene 投影（分组/文字/矢量/图片/降级/缺字体错误）、1000 节点确定性、ZIP/PNG helper。
+- `tests/document.test.ts` (10)：UDD 校验/迁移、AssetStore 限制、Scene 投影（分组/文字/矢量/图片/降级/缺字体错误）、1000 节点确定性、ZIP/PNG helper。
 - `tests/sketch.test.ts` (3)：检测/导入/降级/投影/非法输入。
 - `tests/psd.test.ts` (3)：检测/导入/真实结构映射/投影/非法输入。
 - `tests/figma.test.ts` (5)：bridge JSON 导入/导出、PSD → Figma → Sketch、Figma → PSD/Sketch、非法输入与 image-fill 降级、文字颜色往返回归。
 - `tests/convert.test.ts` (10)：PSD/PSB 导出回读、渐变、椭圆矢量、容器背景、混合模式、组件实例展开、图片尺寸保持、Sketch image fill 回读、CLI `cg convert`、链式确定性。
 - `tests/formats-render.e2e.test.ts` (3)：Sketch/PSD 导入→投影→浏览器渲染；Sketch 确定性渲染；Sketch ↔ PSD 转换产物 Chromium 渲染。
 
-## 8. 遗留与下一步
+## 8. Web 编辑器接入（浏览器实测）
 
-- 在可访问 GitHub 的环境重跑 `scripts/verify-real-samples.mjs`，把真实样本链式转换结果归档。
+`packages/web` 已接入格式导入：`lib/design-import.ts` 把 PSD/PSB、Sketch、Figma bridge JSON
+导入为 UDD，投影成 Scene，再组装成既有编辑器消费的 `PackageContents`。
+
+用无头 Chromium 驱动真实页面实测（`vite` dev server + playwright-core）：
+
+| 格式 | 导入 | 渲染 | 图层树 | 交互编辑 |
+|---|---|---|---|---|
+| `sample-poster.psd` | ok | ok（11 节点） | ok | 选中 / 拖拽 / 属性编辑 / 撤销 均生效 |
+| `sample-poster.sketch` | ok | ok | ok | 同上 |
+| `sample-poster.figma.json` | ok | ok | ok | 同上 |
+
+- 拖拽后状态栏显示「已修改 · layer-4 几何」，属性面板可改 x/y/宽高/透明度/背景色/文字色，撤销按钮启用。
+- 设计格式导入后默认走「结构拆解」实时渲染：导入路径没有包内 `preview.png`（那是导出时的旧图）。
+- 降级面板摊开导入阶段丢失的特性（如 `vector.shape-without-path`、`text.bounds`、`font.bytes-missing`），不静默丢弃。
+
+**浏览器端的字体限制**：浏览器没有可靠的字体文件来源（系统字体不可读、仓库不内置字体），
+因此投影新增 `allowSystemFonts` 选项——注册无字节占位字体资产、`style.fontFamily` 交给宿主解析，
+并记录 `font.bytes-missing` 降级。**这意味着浏览器内的文字排版与 Photoshop/Sketch 中可能不一致**，
+仅用于交互预览；导出与确定性渲染路径不启用该选项。
+
+## 9. 遗留与下一步
+
 - Photoshop / Sketch.app / Figma 客户端实机打开验证（需要相应软件环境）。
 - Konva/Fabric/Pixi 的 1000/5000 节点交互 FPS 与内存基准（M2 开工前补做）。
 - 超大 PSD/PSB 与大量图层的内存/耗时基准。
+- Web 端从编辑器导出回设计格式（当前只能导出 `.cgpkg` / PNG / HTML）。
+- 浏览器端文字排版与专业软件的一致性（受 `allowSystemFonts` 限制）。
