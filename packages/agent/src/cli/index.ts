@@ -415,6 +415,7 @@ export function createProgram(io: CliIo = defaultIo): Command {
     .option('--rasterize', 'rasterize SVG/Canvas/complex-CSS nodes when converting .cgpkg (requires Chromium)')
     .option('--execute-canvas-scripts', 'allow running .cgpkg Canvas node scripts while rasterizing (untrusted files: keep off)')
     .option('--rasterize-text', 'rasterize text layers too, so the file displays correctly without installing fonts (text becomes non-editable)')
+    .option('--generate-txt2', 'experimental PSD point-text layout from font files, for isolated Photoshop testing only')
     .requiredOption('--to <format>', 'output format: psd | sketch | figma | cgpkg')
     .option('--output <file>', 'output file path (default: sibling with target extension)')
     .option('--report <file>', 'write JSON conversion report to a file')
@@ -424,6 +425,14 @@ export function createProgram(io: CliIo = defaultIo): Command {
       try {
         const input = path.resolve(options.input);
         const to = String(options.to).toLowerCase();
+        if (options.generateTxt2 && (to !== 'psd' || options.rasterizeText)) {
+          process.exitCode = fail(io, {
+            code: 'PSD_TXT2_CONFLICT',
+            message: '--generate-txt2 requires --to psd without --rasterize-text',
+            stage: 'cli'
+          });
+          return;
+        }
         if (to !== 'psd' && to !== 'sketch' && to !== 'figma' && to !== 'cgpkg') {
           process.exitCode = fail(io, {
             code: 'FORMAT_UNSUPPORTED',
@@ -476,6 +485,7 @@ export function createProgram(io: CliIo = defaultIo): Command {
           to,
           fileName: inputName,
           outputFileName: path.basename(output),
+          ...(options.generateTxt2 ? { generateTextLayout: true } : {}),
           ...(options.page ? { pageId: String(options.page) } : {}),
           ...(options.frame ? { frameId: String(options.frame) } : {}),
           ...(rasterize ? { rasterize } : {}),

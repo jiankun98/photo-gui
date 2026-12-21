@@ -93,6 +93,19 @@ async function regression() {
   assert.deepEqual(report.layers.map(l => l.index), [2, 0, 1]);
   assert.deepEqual(report.layers[0].glyphLines, [[20], [21]]);
   assert.deepEqual(report.layers[0].paragraphs, [3, 4]);
+  // Native Photoshop 2026 files can have independent editor and frame orders.
+  const reordered = structuredClone(raw);
+  reordered[98][0] = 13;
+  for (const [i, editor] of reordered[1][1].entries()) {
+    const frame = (i + 1) % 3;
+    editor[1][0][0][0] = frame;
+    editor[1][2][0][10] = frame;
+  }
+  const modern = inspectPsdTextLayout({ ...original, engineData: encode(reordered) });
+  assert.deepEqual(modern.layers.map(l => [l.index, l.frameIndex]), [[2, 0], [0, 1], [1, 2]]);
+  reordered[1][1][0][1][0][0][0] = 0;
+  reordered[1][1][0][1][2][0][10] = 0;
+  assert.throws(() => inspectPsdTextLayout({ ...original, engineData: encode(reordered) }), /Invalid Txt2 frame/);
   assert.throws(() => inspectPsdTextLayout({}), /Missing document Txt2/);
   for (const [edit, pattern] of [
     [r => r[1][1][0][0][0] = '错误\r', /text mismatch/],

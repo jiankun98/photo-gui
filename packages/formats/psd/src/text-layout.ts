@@ -134,7 +134,7 @@ export function inspectPsdTextLayout(psd: Psd) {
     log: () => { throw new Error('Malformed Txt2'); }
   });
   const version = raw?.[98]?.[0];
-  check(version === 7 || version === 14, 'Unsupported Txt2 version ' + version);
+  check(version === 7 || version === 13 || version === 14, 'Unsupported Txt2 version ' + version);
   check(Array.isArray(raw[0]?.[1]?.[0]) && raw[0]?.[8] && raw[1], 'Incomplete Txt2 resources');
   const fonts = raw[0][1][0].map(record => record[0][0][0]);
   const editors = raw[1][1];
@@ -143,6 +143,7 @@ export function inspectPsdTextLayout(psd: Psd) {
   check(layers.size > 0 && Array.isArray(editors) && Array.isArray(frames) && editors.length === layers.size &&
     frames.length === layers.size, 'Txt2 editor/frame count mismatch');
   const used = new Set<number>();
+  const usedFrames = new Set<number>();
   const records = Array.from(layers, ([rawRef, layer]) => {
     const text = layer.text!;
     const index = text.index;
@@ -152,9 +153,13 @@ export function inspectPsdTextLayout(psd: Psd) {
     const { 0: editor, 1: layout } = editors[index];
     const content = editor[0];
     check(content === text.text.replace(/\r\n?|\n/g, '\r') + '\r', 'TySh/Txt2 text mismatch at ' + rawRef);
-    check(frames[index] && Array.isArray(layout?.[0]) && layout[0].length === 1 &&
-      layout[0][0][0] === index && Array.isArray(layout[2]),
+    // Photoshop 2026 can reorder editors on save while keeping the frame table
+    // in its original order. TextIndex selects the editor, not its frame.
+    const frameIndex = layout?.[0]?.[0]?.[0];
+    check(Array.isArray(layout?.[0]) && layout[0].length === 1 && Number.isInteger(frameIndex) &&
+      frames[frameIndex] && !usedFrames.has(frameIndex) && Array.isArray(layout[2]),
       'Invalid Txt2 frame at ' + rawRef);
+    usedFrames.add(frameIndex);
     function checkedRuns(runs: Run[]) {
       check(Array.isArray(runs) && runs.every(r => Number.isInteger(r[1]) && r[1] > 0) &&
         runs.reduce((n, r) => n + r[1], 0) === content.length, 'Invalid Txt2 run lengths at ' + rawRef);
@@ -178,8 +183,8 @@ export function inspectPsdTextLayout(psd: Psd) {
     checkStyles(text, styles);
     const transform = text.transform;
     check(transform?.length === 6 && transform.every(Number.isFinite), 'Invalid TySh transform at ' + rawRef);
-    return { rawRef, nativeId: layer.id, name: layer.name, index, text: text.text, transform,
-      paragraphs, styles, glyphLines: glyphLines(layout[2], index) };
+    return { rawRef, nativeId: layer.id, name: layer.name, index, frameIndex, text: text.text, transform,
+      paragraphs, styles, glyphLines: glyphLines(layout[2], frameIndex) };
   });
   return { version, fonts, layers: records };
 }

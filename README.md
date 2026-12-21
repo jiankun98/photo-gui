@@ -56,6 +56,8 @@ pnpm cg convert --input ./poster.cgpkg --to psd --output ./poster.psd --rasteriz
 
 若 Photoshop 提示“字体在系统上，但需要更新版面”，请在副本上执行“文字 → 更新所有文字图层”，检查排版后另存。Windows 用户也可试用 [Photoshop 后处理脚本](后续解决方案评估.md)，原有导出命令不依赖 Photoshop。
 
+如果要测试从包内字体直接生成 PSD 文字排版，可为上面的命令增加 `--generate-txt2`，并使用新的输出路径。该选项默认关闭。Photoshop 2026 实测仍可能提示更新，编辑可变字体时字重可能变化。请先保存其他工作，在独立会话中测试。详见 [PSD 包的支持范围和回退说明](packages/formats/psd/README.md) 及 [实机结果与后续计划](后续解决方案评估.md)。
+
 ## 浏览器工作台
 
 ```bash
