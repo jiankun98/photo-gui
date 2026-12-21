@@ -129,3 +129,32 @@ export function preferredFontFamily(names: FontNames | undefined): string | unde
   const candidate = names.typographicFamily ?? names.family;
   return candidate && candidate.trim() !== '' ? candidate.trim() : undefined;
 }
+
+/** Read horizontal font metrics as fractions of an em from an SFNT font. */
+export function readFontMetrics(bytes: Uint8Array): { ascent: number; descent: number; lineGap: number } | undefined {
+  if (bytes.byteLength < 12) return undefined;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const signature = view.getUint32(0);
+  if (signature !== 0x00010000 && signature !== 0x4f54544f && signature !== 0x74727565) return undefined;
+  const count = view.getUint16(4);
+  let head = -1;
+  let hhea = -1;
+  for (let index = 0; index < count; index += 1) {
+    const offset = 12 + index * 16;
+    if (offset + 16 > bytes.byteLength) return undefined;
+    const tag = view.getUint32(offset);
+    const start = view.getUint32(offset + 8);
+    const length = view.getUint32(offset + 12);
+    if (start + length > bytes.byteLength) continue;
+    if (tag === 0x68656164 && length >= 20) head = start;
+    if (tag === 0x68686561 && length >= 10) hhea = start;
+  }
+  if (head < 0 || hhea < 0) return undefined;
+  const units = view.getUint16(head + 18);
+  if (!units) return undefined;
+  return {
+    ascent: view.getInt16(hhea + 4) / units,
+    descent: -view.getInt16(hhea + 6) / units,
+    lineGap: view.getInt16(hhea + 8) / units
+  };
+}

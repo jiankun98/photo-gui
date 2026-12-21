@@ -26,6 +26,7 @@ import {
 } from '@canvas-gui/core/schema';
 import {
   validateUddDocument,
+  textPreviewSignature,
   type AssetStore,
   type UddDegradationRecord,
   type UddDocument,
@@ -43,6 +44,7 @@ import {
   formatError,
   normalizeSvgPath,
   parseColor,
+  readFontMetrics,
   type Diagnostic,
   type ExportOptions,
   type ExportResult
@@ -91,6 +93,18 @@ interface ExportCtx {
   warnings: Diagnostic[];
   degraded: UddDegradationRecord[];
   imageCache: Map<string, Uint8ClampedArray | undefined>;
+  fontMetrics: Map<string, Promise<ReturnType<typeof readFontMetrics>>>;
+}
+
+async function textFontMetrics(style: UddTextStyle | undefined, ctx: ExportCtx): Promise<ReturnType<typeof readFontMetrics>> {
+  const font = ctx.document.assets.fonts.find((item) => item.family === style?.fontFamily || item.id === style?.fontFamily);
+  if (!font?.sha256 || !ctx.store) return undefined;
+  let metrics = ctx.fontMetrics.get(font.sha256);
+  if (!metrics) {
+    metrics = ctx.store.get(font.sha256).then((asset) => asset ? readFontMetrics(asset.bytes) : undefined);
+    ctx.fontMetrics.set(font.sha256, metrics);
+  }
+  return metrics;
 }
 
 interface RgbColor {
@@ -327,8 +341,13 @@ function textStyleFromUdd(
   if (style?.textDecoration === 'line-through') result.strikethrough = true;
   if (style?.fontStyle === 'italic') result.fauxItalic = true;
   if (typeof style?.fontWeight === 'number' && style.fontWeight >= 600) result.fauxBold = true;
-  if (typeof style?.letterSpacing === 'number') result.tracking = style.letterSpacing;
-  if (typeof style?.lineHeight === 'number') result.leading = style.lineHeight;
+  if (typeof style?.letterSpacing === 'number' && style.fontSize && style.fontSize > 0) {
+    result.tracking = (style.letterSpacing / style.fontSize) * 1000;
+  }
+  if (typeof style?.lineHeight === 'number' && style.lineHeight > 0) {
+    result.leading = style.lineHeight;
+    result.autoLeading = false;
+  }
   return result;
 }
 
@@ -694,7 +713,9 @@ function backgroundLayerFromFills(
   height: number,
   fills: UddFill[] | undefined,
   hidden: boolean,
-  opacity = 1
+  opacity = 1,
+  x = 0,
+  y = 0
 ): Layer | undefined {
   const solid = fills?.find(
     (item): item is Extract<UddFill, { type: 'solid' }> => item.type === 'solid' && item.enabled !== false
@@ -719,10 +740,10 @@ function backgroundLayerFromFills(
   const vectorFill = vectorFillFromUdd([fill]);
   const layer: Layer = {
     name,
-    top: 0,
-    left: 0,
-    right: width,
-    bottom: height,
+    top: Math.round(y),
+    left: Math.round(x),
+    right: Math.round(x) + width,
+    bottom: Math.round(y) + height,
     opacity,
     hidden,
     blendMode: 'normal',
@@ -732,7 +753,7 @@ function backgroundLayerFromFills(
     layer.vectorFill = vectorFill;
     // vectorFill 必须配 vectorMask，否则 Photoshop 会把填充铺满整个画布。
     layer.vectorMask = {
-      paths: rectBezierPaths({ x: 0, y: 0, width, height }),
+      paths: rectBezierPaths({ x, y, width, height }),
       disable: false,
       invert: false
     };
@@ -946,7 +967,10 @@ async function convertNode(
       Math.round(frame.width),
       Math.round(frame.height),
       node.fills,
-      false
+      false,
+      1,
+      frame.x,
+      frame.y
     );
     if (background) children.push(background);
     for (const child of node.children ?? []) {
@@ -982,6 +1006,18 @@ async function convertNode(
     const docFonts = ctx.document.assets.fonts ?? [];
     const baseStyle = textStyleFromUdd(runs[0]?.style, docFonts);
     const paragraphStyle = paragraphStyleFromUdd(runs[0]?.style);
+    const style = runs[0]?.style;
+    const fontSize = style?.fontSize ?? 16;
+    const metrics = await textFontMetrics(style, ctx) ?? { ascent: 0.8, descent: 0.2, lineGap: 0 };
+    const specifiedLineHeight = typeof style?.lineHeight === 'number' ? style.lineHeight : undefined;
+    const lineHeight = specifiedLineHeight && specifiedLineHeight > 0
+      ? specifiedLineHeight
+      : (metrics.ascent + metrics.descent + metrics.lineGap) * fontSize;
+    const lineCount = text.split(/\r?\n/).length;
+    const remainingHeight = Math.max(0, frame.height - lineHeight * lineCount);
+    const verticalOffset = style?.verticalAlign === 'center' ? remainingHeight / 2 : style?.verticalAlign === 'bottom' ? remainingHeight : 0;
+    const baseline = verticalOffset + (lineHeight - (metrics.ascent + metrics.descent) * fontSize) / 2 + metrics.ascent * fontSize;
+    const anchorX = frame.x + (style?.textAlign === 'center' ? frame.width / 2 : style?.textAlign === 'right' ? frame.width : 0);
     const differing = runs.some((run, index) => index > 0 && JSON.stringify(run.style) !== JSON.stringify(runs[0]?.style));
     const styleRuns = differing
       ? runs.map((run) => ({ length: run.text.length, style: textStyleFromUdd(run.style, docFonts) }))
@@ -994,18 +1030,34 @@ async function convertNode(
         nodeId: node.id
       });
     }
-    ctx.degraded.push({
-      feature: 'text.raster-preview',
-      strategy: 'omit',
-      message: 'PSD text layer is written as editable text data without a rendered bitmap preview raster',
-      nodeId: node.id
-    });
+    let preview: Partial<Layer> | undefined;
+    if (node.text.preview?.signature === textPreviewSignature(runs, node.frame)) {
+      const asset = ctx.document.assets.images.find((item) => item.id === node.text.preview!.assetId);
+      if (asset?.width && asset.height && asset.width * asset.height <= MAX_PREVIEW_PIXELS) {
+        const data = await getAssetPixels(ctx, asset, node.id);
+        if (data) {
+          const left = Math.round(node.text.preview.frame.x - originX);
+          const top = Math.round(node.text.preview.frame.y - originY);
+          preview = { left, top, right: left + asset.width, bottom: top + asset.height,
+            imageData: { width: asset.width, height: asset.height, data } };
+        }
+      }
+    }
+    if (!preview) {
+      ctx.degraded.push({
+        feature: 'text.raster-preview',
+        strategy: 'omit',
+        message: 'PSD text layer has no rendered bitmap preview; Photoshop may require a text update',
+        nodeId: node.id
+      });
+    }
     return {
       ...base,
+      ...preview,
       name: node.name,
       text: {
         text,
-        transform: [1, 0, 0, 1, frame.x, frame.y],
+        transform: [1, 0, 0, 1, anchorX, frame.y + baseline],
         style: baseStyle,
         ...(styleRuns ? { styleRuns } : {}),
         ...(paragraphStyle ? { paragraphStyle } : {})
@@ -1312,7 +1364,8 @@ export async function exportPsd(
     errors,
     warnings,
     degraded,
-    imageCache: new Map()
+    imageCache: new Map(),
+    fontMetrics: new Map()
   };
 
   const layers: Layer[] = [];
@@ -1373,8 +1426,17 @@ export async function exportPsd(
     channels: 4,
     bitsPerChannel: 8,
     colorMode: 3,
+    // Photoshop displays the last written layer on top. UDD already uses paint order.
     children: layers
   };
+  if (options.compositePng) {
+    const composite = decodePngRgba(options.compositePng);
+    if (composite?.width === width && composite.height === height) {
+      psd.imageData = { width, height, data: composite.data };
+    } else {
+      warnings.push(formatError(STAGE, 'PSD_EXPORT_COMPOSITE_INVALID', 'Composite PNG is invalid or does not match the selected canvas'));
+    }
+  }
   let bytes: Uint8Array;
   try {
     bytes = writePsdUint8Array(psd, { generateThumbnail: false, psb });

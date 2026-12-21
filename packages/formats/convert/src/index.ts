@@ -59,6 +59,8 @@ export interface ImportDesignOptions extends ImportOptions {
   rasterize?: SceneRasterizer;
   /** 文字也栅格化：目标格式无法内嵌字体时，保证对方打开即正常显示（代价是文字不可再编辑）。 */
   rasterizeText?: boolean;
+  /** Keep rendered previews alongside editable text. */
+  textPreviews?: boolean;
 }
 
 export interface ImportDesignResult extends ImportResult {
@@ -174,7 +176,8 @@ export async function importDesign(
       byteLength: bytes.byteLength,
       store,
       ...(options.rasterize ? { rasterize: options.rasterize } : {}),
-      ...(options.rasterizeText ? { rasterizeText: options.rasterizeText } : {})
+      ...(options.rasterizeText ? { rasterizeText: options.rasterizeText } : {}),
+      ...(options.textPreviews ? { textPreviews: true } : {})
     });
     if (!sceneImported.ok || !sceneImported.data) {
       return failResult<ImportDesignResult>(sceneImported.errors, sceneImported.warnings);
@@ -264,7 +267,8 @@ export async function convertDesign(bytes: Uint8Array, options: ConvertOptions):
     store,
     ...(options.limits ? { limits: options.limits } : {}),
     ...(options.rasterize ? { rasterize: options.rasterize } : {}),
-    ...(options.rasterizeText ? { rasterizeText: options.rasterizeText } : {})
+    ...(options.rasterizeText ? { rasterizeText: options.rasterizeText } : {}),
+    ...(options.to === 'psd' && options.rasterize && !options.rasterizeText ? { textPreviews: true } : {})
   });
   if (!imported.ok || !imported.data) {
     return failResult<ConvertResult>(imported.errors, imported.warnings);
@@ -278,10 +282,16 @@ export async function convertDesign(bytes: Uint8Array, options: ConvertOptions):
       from, to: options.to, document: data.document, original: data.original,
       warnings: data.warnings, unsupported: [], degraded: [] }, data.warnings);
   }
+  // The package preview supplies the PSD composite when all source nodes were converted.
+  const compositePng = from === 'cgpkg' && options.to === 'psd' && options.rasterize &&
+    data.unsupported.length === 0 && !options.pageId && !options.frameId
+    ? unpackPackage(bytes).data?.preview
+    : undefined;
   const exported = await exportDesign(data.document, {
     to: options.to,
     fileName: outputFileName,
     assets: data.assets,
+    ...(compositePng ? { compositePng } : {}),
     ...(options.renderPreview ? { renderPreview: options.renderPreview } : {}),
     ...(options.pageId ? { pageId: options.pageId } : {}),
     ...(options.frameId ? { frameId: options.frameId } : {})

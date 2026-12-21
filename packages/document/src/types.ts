@@ -140,6 +140,8 @@ export interface UddTextRun {
 
 export interface UddTextData {
   runs: UddTextRun[];
+  /** Optional rendered pixels and their absolute page bounds, retained alongside editable text. */
+  preview?: { assetId: string; frame: UddFrame; signature: string };
 }
 
 export interface UddImageData {

@@ -561,7 +561,8 @@ function mapTextStyleToAttributes(
   const fallbackFill = node.fills?.find(
     (fill): fill is Extract<UddFill, { type: 'solid' }> => fill.type === 'solid' && fill.enabled !== false
   );
-  const fontName = style?.fontFamily ?? 'Arial';
+  const font = ctx.document.assets.fonts.find((item) => item.family === style?.fontFamily || item.id === style?.fontFamily);
+  const fontName = font?.postScriptName ?? style?.fontFamily ?? 'Arial';
   const fontSize = style?.fontSize ?? 16;
   const color =
     colorJson(style?.color) ??

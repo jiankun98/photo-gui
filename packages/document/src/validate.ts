@@ -311,6 +311,16 @@ function checkNode(
             );
           }
         });
+        if (text.preview !== undefined) {
+          const preview = text.preview;
+          if (!isRecord(preview) || typeof preview.assetId !== 'string' || !imageAssetIds.has(preview.assetId) ||
+              typeof preview.signature !== 'string' || !SHA256_PATTERN.test(preview.signature)) {
+            errors.push(issue('UDD_TEXT_PREVIEW_INVALID', 'text preview requires an image asset and a SHA-256 signature',
+              { nodeId, path: `${path}.text.preview` }));
+          } else {
+            checkFrame(preview.frame, `${path}.text.preview.frame`, errors);
+          }
+        }
       }
       break;
     }

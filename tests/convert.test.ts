@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { writePsd, type Layer, type Psd } from 'ag-psd';
+import { readPsd, writePsd, type Layer, type Psd } from 'ag-psd';
 import { MemoryAssetStore, createUddDocument, projectUddToScene, validateUddDocument } from '@canvas-gui/document';
 import {
   decodePngRgba,
@@ -837,7 +837,7 @@ describe('format conversion via UDD', () => {
 describe('.cgpkg -> design formats', () => {
   const FONT_BYTES = new Uint8Array([0, 1, 2, 3]);
   const DECO_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 90"><circle cx="60" cy="45" r="20" fill="#ff3366"/></svg>';
-  function cgpkgFixture(): Uint8Array {
+  function cgpkgFixture(withShadow = false): Uint8Array {
     const scene = {
       format: 'canvas-gui.scene',
       schemaVersion: 1,
@@ -854,7 +854,7 @@ describe('.cgpkg -> design formats', () => {
             type: 'box',
             name: 'Panel',
             frame: { x: 10, y: 10, width: 60, height: 40 },
-            style: { backgroundColor: '#3366ff', borderRadius: '8px' }
+            style: { backgroundColor: '#3366ff', borderRadius: '8px', ...(withShadow ? { boxShadow: '2px 3px 4px 1px #000000' } : {}) }
           },
           {
             id: 'title',
@@ -931,24 +931,111 @@ describe('.cgpkg -> design formats', () => {
 
   it('rasterizes SVG nodes when a rasterizer is supplied', async () => {
     const bytes = cgpkgFixture();
-    const png = encodePngRgba(4, 3, new Uint8Array(4 * 3 * 4).fill(128))!;
     let requested = 0;
     const converted = await convertDesign(bytes, {
       to: 'psd',
       fileName: 'design.cgpkg',
       rasterize: async (request) => {
         requested += 1;
-        expect(request.node.id).toBe('deco');
-        expect(request.width).toBe(120);
-        expect(request.height).toBe(90);
-        return png;
+        if (request.node.id === 'deco') {
+          expect(request.width).toBe(120);
+          expect(request.height).toBe(90);
+        } else {
+          expect(request.node.id).toBe('title');
+        }
+        return encodePngRgba(request.width, request.height, new Uint8Array(request.width * request.height * 4).fill(128));
       }
     });
     expect(converted.ok).toBe(true);
-    expect(requested).toBe(1);
+    expect(requested).toBe(2);
     const data = converted.data!;
     expect(data.unsupported.some((item) => item.feature === 'scene.svg')).toBe(false);
     expect(data.degraded.some((item) => item.feature === 'scene.svg' && item.strategy === 'rasterize')).toBe(true);
+  });
+
+  it('anchors centered PSD text at the center and places its baseline below the frame top', async () => {
+    const converted = await convertDesign(cgpkgFixture(), { to: 'psd', fileName: 'design.cgpkg' });
+    expect(converted.ok).toBe(true);
+    const psd = readPsd(converted.data!.bytes, { skipLayerImageData: true, skipCompositeImageData: true, skipThumbnail: true });
+    const title = psd.children?.find((layer) => layer.name === 'Title');
+    expect(title?.text?.transform?.[4]).toBe(40);
+    expect(title?.text?.transform?.[5]).toBeCloseTo(25.2);
+  });
+
+  it('writes and imports PSD layers in Photoshop paint order', async () => {
+    const converted = await convertDesign(cgpkgFixture(), { to: 'psd', fileName: 'design.cgpkg' });
+    expect(converted.ok).toBe(true);
+    const psd = readPsd(converted.data!.bytes, { skipLayerImageData: true, skipCompositeImageData: true, skipThumbnail: true });
+    const names = psd.children!.map((layer) => layer.name);
+    expect(names.indexOf('Panel')).toBeLessThan(names.indexOf('Title'));
+    const imported = await importPsd(converted.data!.bytes, { fileName: 'out.psd' });
+    const importedNames = collectNodes(imported.data!.document).map((node) => node.name);
+    expect(importedNames.indexOf('Panel')).toBeLessThan(importedNames.indexOf('Title'));
+  });
+
+  it('stores the package preview as the PSD composite when all nodes are converted', async () => {
+    const converted = await convertDesign(cgpkgFixture(), {
+      to: 'psd',
+      rasterize: async (request) => encodePngRgba(request.width, request.height, new Uint8Array(request.width * request.height * 4))
+    });
+    expect(converted.ok).toBe(true);
+    await importPsd(converted.data!.bytes);
+    const psd = readPsd(converted.data!.bytes, { useImageData: true, skipLayerImageData: true, skipThumbnail: true });
+    expect(psd.imageData?.width).toBe(120);
+    expect(Array.from(psd.imageData!.data.slice(0, 4))).toEqual([255, 255, 255, 255]);
+  });
+
+  it('keeps editable PSD text and its rendered bitmap, then discards stale previews', async () => {
+    const converted = await convertDesign(cgpkgFixture(), {
+      to: 'psd',
+      rasterize: async (request) => encodePngRgba(request.width, request.height,
+        new Uint8Array(request.width * request.height * 4).fill(180))
+    });
+    expect(converted.ok).toBe(true);
+    const imported = await importPsd(converted.data!.bytes);
+    expect(imported.ok).toBe(true);
+    const psd = readPsd(converted.data!.bytes, { useImageData: true, skipCompositeImageData: true, skipThumbnail: true });
+    const title = psd.children!.find((layer) => layer.name === 'Title');
+    expect(title?.text?.text).toBe('Hello');
+    expect(title?.imageData?.width).toBe(56);
+    expect(title?.imageData?.height).toBe(20);
+    expect(title?.imageData?.data[0]).toBe(180);
+    const node = collectNodes(imported.data!.document).find((item) => item.kind === 'text');
+    expect(node?.kind).toBe('text');
+    if (node?.kind !== 'text') throw new Error('Text layer missing');
+    expect(node.text.preview).toBeDefined();
+    node.text.runs[0]!.text = 'Changed';
+    const edited = await exportPsd(imported.data!.document, { assets: imported.data!.assets });
+    expect(edited.ok).toBe(true);
+    expect(edited.data!.degraded.some((item) => item.feature === 'text.raster-preview')).toBe(true);
+  });
+
+  it('reports a failed text preview without dropping editable text', async () => {
+    const converted = await convertDesign(cgpkgFixture(), {
+      to: 'psd',
+      rasterize: async (request) => request.node.type === 'text' ? undefined :
+        encodePngRgba(request.width, request.height, new Uint8Array(request.width * request.height * 4))
+    });
+    expect(converted.ok).toBe(true);
+    expect(converted.data!.warnings.some((item) => item.code === 'CGPKG_TEXT_PREVIEW_FAILED')).toBe(true);
+    expect(converted.data!.unsupported.some((item) => item.feature === 'scene.text')).toBe(false);
+    expect(collectNodes(converted.data!.document).some((item) => item.kind === 'text')).toBe(true);
+  });
+
+  it('rasterizes CSS shadows with room outside the frame', async () => {
+    const requests: { id: string; width: number; height: number; padding?: number }[] = [];
+    const converted = await convertDesign(cgpkgFixture(true), {
+      to: 'psd',
+      rasterize: async (request) => {
+        requests.push({ id: request.node.id, width: request.width, height: request.height, padding: request.padding });
+        return encodePngRgba(request.width, request.height, new Uint8Array(request.width * request.height * 4));
+      }
+    });
+    expect(converted.ok).toBe(true);
+    expect(requests.find((request) => request.id === 'panel')).toEqual({ id: 'panel', width: 92, height: 72, padding: 16 });
+    const panel = collectNodes(converted.data!.document).find((node) => node.id === 'panel');
+    expect(panel?.kind).toBe('image');
+    expect(panel?.frame).toEqual({ x: -6, y: -6, width: 92, height: 72 });
   });
 });
 
@@ -1098,6 +1185,11 @@ describe('font name mapping', () => {
       // 回读得到的是 PSD 里实际写入的字体引用。
       expect(textNode.text.runs[0]?.style.fontFamily).toBe('TestFamily-Bold');
     }
+    const sketch = await exportSketch(doc, { fileName: 'font.sketch', assets: store });
+    expect(sketch.ok).toBe(true);
+    const files = readFormatZip(sketch.data!.bytes).files;
+    const page = [...files.entries()].find(([name]) => name.startsWith('pages/'))!;
+    expect(new TextDecoder().decode(page[1])).toContain('TestFamily-Bold');
   });
 });
 

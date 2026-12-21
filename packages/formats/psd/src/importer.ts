@@ -28,6 +28,7 @@ import {
 import {
   MemoryAssetStore,
   createUddDocument,
+  textPreviewSignature,
   validateUddDocument,
   type AssetStore,
   type UddDegradationRecord,
@@ -236,12 +237,13 @@ function parsePsdTextStyle(value: TextStyle | undefined, paragraph?: { justifica
   }
   const fontSize = value?.fontSize;
   if (typeof fontSize === 'number' && fontSize > 0) style.fontSize = fontSize;
+  if (typeof value?.leading === 'number' && value.leading > 0 && value.autoLeading === false) style.lineHeight = value.leading;
   const fillColor = colorToCss(value?.fillColor);
   if (fillColor) style.color = fillColor;
   if (value?.underline) style.textDecoration = 'underline';
   if (value?.strikethrough) style.textDecoration = 'line-through';
-  if (typeof value?.tracking === 'number' && value.tracking !== 0) {
-    style.letterSpacing = value.tracking;
+  if (typeof value?.tracking === 'number' && value.tracking !== 0 && fontSize && fontSize > 0) {
+    style.letterSpacing = value.tracking * fontSize / 1000;
   }
   if (paragraph && typeof paragraph.justification === 'string') {
     const justification = paragraph.justification;
@@ -654,10 +656,16 @@ async function convertLayer(
     if (textFrame.width <= 0 || textFrame.height <= 0) {
       const lines = layer.text.text.split(/\r?\n/);
       const longest = Math.max(1, ...lines.map((line) => line.length));
+      const width = Math.max(1, Math.round(longest * fontSize * 0.62));
+      const style = runs[0]?.style;
+      const lineHeight = typeof style?.lineHeight === 'number' ? style.lineHeight : fontSize;
+      const anchorX = layer.text.transform?.[4] ?? frame.x;
+      const baselineY = layer.text.transform?.[5] ?? frame.y;
+      const alignment = style?.textAlign;
       textFrame = {
-        x: frame.x,
-        y: frame.y,
-        width: Math.max(1, Math.round(longest * fontSize * 0.62)),
+        x: anchorX - (alignment === 'center' ? width / 2 : alignment === 'right' ? width : 0),
+        y: baselineY - (lineHeight - fontSize) / 2 - fontSize * 0.8,
+        width,
         height: Math.max(1, Math.round(lines.length * fontSize * 1.25))
       };
       ctx.degraded.push({
@@ -685,12 +693,16 @@ async function convertLayer(
         }
       }
     }
+    const preview = frame.width > 0 && frame.height > 0
+      ? await layerImageAsset(ctx, layer, name, `psd:${rawRef}:text-preview`, id)
+      : undefined;
     return {
       ...common,
       kind: 'text',
       frame: textFrame,
       ...(rotation && Math.abs(rotation) > 1e-4 ? { transform: { rotation } } : {}),
-      text: { runs }
+      text: { runs, ...(preview ? { preview: { assetId: preview.id, frame,
+        signature: textPreviewSignature(runs, textFrame) } } : {}) }
     };
   }
 

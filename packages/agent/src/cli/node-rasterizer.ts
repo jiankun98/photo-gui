@@ -79,13 +79,13 @@ export function createNodeRasterizer(options: NodeRasterizerOptions): SceneRaste
   const executeCanvasScripts = options.executeCanvasScripts ?? false;
 
   return async (request: RasterizeRequest): Promise<Uint8Array | undefined> => {
-    const { node, width, height } = request;
+    const { node, width, height, padding = 0 } = request;
     if (node.type === 'canvas' && !executeCanvasScripts) return undefined;
 
     // 只含该节点的临时场景：节点落在原点，画布尺寸=节点尺寸。
     const isolated: SceneNode = {
       ...structuredClone(node),
-      frame: { x: 0, y: 0, width, height },
+      frame: { x: padding, y: padding, width: width - padding * 2, height: height - padding * 2 },
       opacity: 1, rotation: 0, blendMode: 'normal', visible: true
     } as SceneNode;
 

@@ -19,6 +19,7 @@ import { parseColor, preferredFontFamily, readFontNames } from '@canvas-gui/form
 import {
   MemoryAssetStore,
   createUddDocument,
+  textPreviewSignature,
   type AssetStore,
   type UddDegradationRecord,
   type UddEffect,
@@ -41,6 +42,8 @@ export interface RasterizeRequest {
   frame: Frame;
   width: number;
   height: number;
+  /** Transparent space around the node for effects extending beyond its frame. */
+  padding?: number;
 }
 
 export type SceneRasterizer = (
@@ -65,6 +68,8 @@ export interface ImportSceneOptions {
    * 代价是目标文件里不能再编辑文字。默认关闭（保留可编辑性）。
    */
   rasterizeText?: boolean;
+  /** Render a bitmap preview alongside editable text for PSD consumers. */
+  textPreviews?: boolean;
 }
 
 export interface ImportSceneResult {
@@ -278,6 +283,14 @@ function shadowEffects(value: unknown): UddEffect[] | undefined {
   return effects;
 }
 
+function shadowPadding(effects: UddEffect[] | undefined): number {
+  return Math.ceil(Math.max(0, ...(effects ?? []).map((effect) =>
+    effect.type === 'shadow' || effect.type === 'inner-shadow'
+      ? 3 * effect.blur + Math.abs(effect.spread ?? 0) + Math.max(Math.abs(effect.x), Math.abs(effect.y))
+      : 0
+  )));
+}
+
 function strokeFromStyle(style: StyleMap): UddStroke | undefined {
   let width = parsePx(style.borderWidth);
   let color = typeof style.borderColor === 'string' ? style.borderColor : undefined;
@@ -420,7 +433,9 @@ export async function importSceneToUdd(
   const registerRaster = async (
     node: SceneNode,
     frame: Frame,
-    reason: string
+    reason: string,
+    padding = 0,
+    preview = false
   ): Promise<UddNode | undefined> => {
     if (!options.rasterize) {
       unsupported.push({
@@ -430,12 +445,17 @@ export async function importSceneToUdd(
       });
       return undefined;
     }
-    const width = Math.max(1, Math.round(frame.width));
-    const height = Math.max(1, Math.round(frame.height));
+    const width = Math.max(1, Math.round(frame.width)) + padding * 2;
+    const height = Math.max(1, Math.round(frame.height)) + padding * 2;
     let png: Uint8Array | undefined;
     try {
-      png = await options.rasterize({ node, frame, width, height });
+      png = await options.rasterize({ node, frame, width, height, ...(padding ? { padding } : {}) });
     } catch (error) {
+      if (preview) {
+        warnings.push({ code: 'CGPKG_TEXT_PREVIEW_FAILED', stage: STAGE, nodeId: node.id,
+          message: `Text preview for "${node.name ?? node.id}" failed: ${(error as Error).message}` });
+        return undefined;
+      }
       unsupported.push({
         feature: `scene.${node.type}`,
         nodeId: node.id,
@@ -444,6 +464,11 @@ export async function importSceneToUdd(
       return undefined;
     }
     if (!png || png.byteLength === 0) {
+      if (preview) {
+        warnings.push({ code: 'CGPKG_TEXT_PREVIEW_FAILED', stage: STAGE, nodeId: node.id,
+          message: `Text preview for "${node.name ?? node.id}" produced no bytes` });
+        return undefined;
+      }
       unsupported.push({
         feature: `scene.${node.type}`,
         nodeId: node.id,
@@ -452,6 +477,11 @@ export async function importSceneToUdd(
       return undefined;
     }
     const size = readPngSize(png);
+    if (preview && (!size || size.width !== width || size.height !== height)) {
+      warnings.push({ code: 'CGPKG_TEXT_PREVIEW_FAILED', stage: STAGE, nodeId: node.id,
+        message: `Text preview for "${node.name ?? node.id}" has unexpected dimensions` });
+      return undefined;
+    }
     const stored = await store.put(png, 'image/png');
     const assetId = `img-${stored.sha256.slice(0, 12)}`;
     if (!imageAssets.has(assetId)) {
@@ -465,17 +495,19 @@ export async function importSceneToUdd(
         source: `cgpkg-raster:${reason}`
       });
     }
-    degraded.push({
-      feature: `scene.${node.type}`,
-      strategy: 'rasterize',
-      message: `Node "${node.name ?? node.id}" was rasterized (${reason}); it is no longer editable in the target format`,
-      nodeId: node.id
-    });
+    if (!preview) {
+      degraded.push({
+        feature: `scene.${node.type}`,
+        strategy: 'rasterize',
+        message: `Node "${node.name ?? node.id}" was rasterized (${reason}); it is no longer editable in the target format`,
+        nodeId: node.id
+      });
+    }
     return {
       id: safeId(node.id),
       kind: 'image',
       name: node.name ?? node.id,
-      frame: { x: frame.x, y: frame.y, width, height },
+      frame: { x: frame.x - padding, y: frame.y - padding, width, height },
       opacity: clamp01(finite(node.opacity, 1)),
       visible: node.visible !== false,
       locked: node.locked === true,
@@ -568,7 +600,7 @@ export async function importSceneToUdd(
     if (node.type === 'text') {
       if (options.rasterizeText && options.rasterize) {
         // 文字以像素交付：不需要对方安装字体，代价是目标文件里不可再编辑。
-        return registerRaster(node, frame, 'text-font-not-embedded');
+        return registerRaster({ ...node, style }, frame, 'text-font-not-embedded', shadowPadding(shadowEffects(style.textShadow)));
       }
       recordIgnoredStyles(['fontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'color', 'lineHeight', 'letterSpacing',
         'textAlign', 'verticalAlign', 'textDecoration', 'textDecorationLine']);
@@ -598,10 +630,18 @@ export async function importSceneToUdd(
           nodeId: node.id
         });
       }
+      const preview = options.textPreviews && options.rasterize
+        ? await registerRaster({ ...node, style }, frame, 'text-preview', shadowPadding(shadowEffects(style.textShadow)), true)
+        : undefined;
+      const runs = [{ text, style: runStyle }];
       return {
         ...common,
         kind: 'text',
-        text: { runs: [{ text, style: runStyle }] }
+        text: {
+          runs,
+          ...(preview?.kind === 'image' ? { preview: { assetId: preview.image.assetId, frame: preview.frame,
+            signature: textPreviewSignature(runs, frame) } } : {})
+        }
       };
     }
 
@@ -645,6 +685,12 @@ export async function importSceneToUdd(
 
     if (node.type === 'box') {
       recordIgnoredStyles(['background', 'backgroundColor', 'backgroundImage', 'boxShadow', 'borderRadius', 'border', 'borderWidth', 'borderColor', 'borderStyle']);
+      // Preserve CSS shadow geometry and color without relying on native effect descriptors.
+      if (options.rasterize && shadow?.length) {
+        const padding = shadowPadding(shadow);
+        const raster = await registerRaster({ ...node, style }, frame, 'css-box-shadow', padding);
+        if (raster) return raster;
+      }
       const parsed = fillsFromStyle(style);
       if ('raster' in parsed) {
         // 复杂背景无法结构化表达：栅格化该节点。

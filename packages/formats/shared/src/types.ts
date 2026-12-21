@@ -78,6 +78,8 @@ export interface ExportOptions {
   /** Page/artboard selection; defaults to the first page and its first frame. */
   pageId?: string;
   frameId?: string;
+  /** Optional flattened PNG matching the selected canvas, for formats that store a composite. */
+  compositePng?: Uint8Array;
 }
 
 export interface ExportResult {
