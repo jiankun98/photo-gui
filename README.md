@@ -56,7 +56,7 @@ pnpm cg convert --input ./poster.cgpkg --to psd --output ./poster.psd --rasteriz
 
 若 Photoshop 提示“字体在系统上，但需要更新版面”，请在副本上执行“文字 → 更新所有文字图层”，检查排版后另存。Windows 用户也可试用 [Photoshop 后处理脚本](后续解决方案评估.md)，原有导出命令不依赖 Photoshop。
 
-如果要测试从包内字体直接生成 PSD 文字排版，可为上面的命令增加 `--generate-txt2`，并使用新的输出路径。该选项默认关闭。Photoshop 2026 实测仍可能提示更新，编辑可变字体时字重可能变化。请先保存其他工作，在独立会话中测试。详见 [PSD 包的支持范围和回退说明](packages/formats/psd/README.md) 及 [实机结果与后续计划](后续解决方案评估.md)。
+如果要测试从包内字体直接生成 PSD 文字排版，可为上面的命令增加 `--generate-txt2`，并使用新的输出路径。该选项默认关闭。当前实验版写入 Txt2 版本 13，支持部分单字重轴可变字体。版本 7 曾在 Photoshop 2026 出现更新提示和编辑后字重变化，版本 13 仍待实机验收。请先保存其他工作，在独立会话中测试。详见 [PSD 包的支持范围和回退说明](packages/formats/psd/README.md) 及 [实机结果与后续计划](后续解决方案评估.md)。
 
 ## 浏览器工作台
 
@@ -111,3 +111,12 @@ pnpm web:build
 ```
 
 测试需要本地 `tests/` 目录，渲染测试还需要 Chromium。`tests/`、`examples/` 和 `artifacts/` 由本地保存，不随仓库分发。
+
+要单独验证 PSD 文字导出，在仓库根目录运行以下命令。这三项检查自带内存样本，无需本地 `tests/`、Photoshop 或系统字体。
+
+```bash
+pnpm build
+node scripts/verify-psd-text.mjs
+node scripts/verify-psd-txt2.mjs
+node scripts/verify-psd-generate-txt2.mjs
+```

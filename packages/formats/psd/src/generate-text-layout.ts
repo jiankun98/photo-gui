@@ -2,8 +2,12 @@ import { readPsd, writePsdUint8Array, type Layer, type LayerTextData, type Psd }
 import { sha256OfBytes } from '@canvas-gui/core/schema';
 import type { AssetStore, UddDocument, UddTextNode } from '@canvas-gui/document';
 import { readPointFont, type PointFont } from './point-font.js';
-import { coordinates, encodePointEngine, paint, real, type Dictionary, type EngineFont } from './txt2-engine.js';
+import { coordinates, encodePointEngine, engineVersion, paint, real, type Dictionary, type EngineFont } from './txt2-engine.js';
 import { inspectPsdTextLayout } from './text-layout.js';
+
+// AdobeInvisFont marker widths measured in 16.16 em units on the v13 controls.
+const spaceMarker = 13565 / 65536;
+const paragraphMarker = 30212 / 65536;
 
 // Scope: explicit lines of horizontal point text. Rotation and translation belong
 // to the TySh transform. All dimensions in the composition tree are local.
@@ -22,15 +26,16 @@ function compose(text: LayerTextData, face: PointFont, fontIndex: number, index:
   const character: Dictionary = {
     0: fontIndex, 1: real(size), 2: !!style.fauxBold, 3: !!style.fauxItalic,
     4: style.leading === undefined, 5: real(style.leading ?? 0), 8: tracking,
-    11: 0, 18: false, 53: paint(color.r, color.g, color.b)
+    11: 0, 18: false, 53: paint(color.r, color.g, color.b), 91: fontIndex, 92: real(0)
   };
   const lines = text.text.split('\n');
   const top = -face.ascent * size;
   const bottom = face.descent * size;
+  const innerTop = -face.innerAscent * size, innerBottom = face.innerDescent * size;
   const spacing = tracking * size / 1000;
   const space = face.glyph(32);
   const glyphLines: number[][] = [];
-  let left = 0, right = 0;
+  let left = 0, right = 0, offset = 0;
   const composed = lines.map((line, row) => {
     // Each line includes one terminal CR, represented in the glyph list by space.
     if (!line || line.length > 8192 ||
@@ -38,37 +43,58 @@ function compose(text: LayerTextData, face: PointFont, fontIndex: number, index:
       throw new Error('Expected nonempty Latin or Chinese lines without complex shaping');
     }
     const ids: number[] = [];
-    let width = 0;
+    const positions = [0], markers: number[] = [], markerPositions: number[] = [];
+    let pen = 0;
     for (let i = 0; i < line.length; i++) {
       const glyph = face.glyph(line.charCodeAt(i));
       ids.push(glyph.id);
-      width += glyph.advance * size + spacing;
+      const step = glyph.advance * size + spacing;
+      if (step <= 0) throw new Error('Non-positive glyph advance');
+      // The separate /22 run places visible whitespace markers.
+      if (line[i] === ' ') {
+        markers.push(114);
+        markerPositions.push(pen + (step - spaceMarker * size) / 2);
+      }
+      pen += step;
+      positions.push(pen);
     }
+    // Tracking affects the next origin but is excluded from the visible width.
+    const width = pen - spacing;
     if (width <= 0) throw new Error('Non-positive text advance');
     ids.push(space.id);
+    const end = pen + space.advance * size + spacing;
+    if (end <= pen) throw new Error('Non-positive terminal advance');
+    positions.push(end);
+    markers.push(row === lines.length - 1 ? 4 : 115);
+    markerPositions.push(pen, end);
     glyphLines.push(ids);
     const x = align === 2 ? -width / 2 : align === 1 ? -width : 0;
     left = Math.min(left, x);
     right = Math.max(right, x + width);
     const y = row * leading;
     const glyph: Dictionary = {
-      99: '/G', 1: coordinates(0, top, width, bottom), 5: ids,
+      99: '/G', 1: coordinates(0, top, width, bottom),
       6: spacing ? { 0: [{ 3: real(spacing) }], 1: [ids.length] } : undefined,
       8: coordinates(x, y + top, x + width, y + bottom),
-      9: coordinates(x, y + top, x + width + space.advance * size, y + bottom),
-      11: true, 12: real(top), 13: real(bottom), 20: 0
+      9: coordinates(x, y + top, x + pen + paragraphMarker * size, y + bottom),
+      11: true, 12: real(top), 13: real(bottom), 20: 0,
+      21: { 0: ids, 1: coordinates(...positions), 2: coordinates(-top), 5: 1 },
+      22: { 0: markers, 1: coordinates(...markerPositions), 2: coordinates(-top) },
+      23: true, 24: 0, 25: real(innerTop), 26: real(innerBottom)
     };
     const span: Dictionary = {
       99: '/S', 0: x ? { 0: coordinates(x, 0) } : undefined,
-      15: { 0: ids.length, 2: 0, 5: false }, 6: [glyph]
+      15: { 0: ids.length, 2: 0, 5: false, 6: 0 }, 20: offset, 6: [glyph]
     };
+    offset += ids.length;
     return {
       99: '/L', 0: y ? { 0: coordinates(0, y) } : undefined, 1: coordinates(0, top, 0, bottom),
-      10: y ? real(y) : undefined, 14: real(top), 15: real(bottom), 6: [span]
+      10: y ? real(y) : undefined, 14: real(top), 15: real(bottom),
+      16: real(innerTop), 17: real(innerBottom), 6: [span]
     };
   });
   const paragraphs = lines.map(line => ({
-    0: { 0: { 0: '', 5: { 0: align, 9: false }, 6: 0 } }, 1: line.length + 1
+    0: { 0: { 0: '', 5: { 0: align, 9: false, 35: 0 }, 6: 0 } }, 1: line.length + 1
   }));
   const content = lines.join('\r') + '\r';
   const frame: Dictionary = {
@@ -83,7 +109,7 @@ function compose(text: LayerTextData, face: PointFont, fontIndex: number, index:
     1: {
       0: [{ 0: index }],
       1: lines.length > 1 ? { 0: lines.map(line => ({ 0: { 1: 1 }, 1: line.length + 1 })) } : undefined,
-      2: [{ 99: '/PC', 5: 0, 6: [frame] }]
+      2: [{ 99: '/PC', 5: 0, 6: [frame] }], 4: engineVersion, 5: 0
     }
   };
   // The new PSD uses the default 72 ppi. Point bounds are relative to the first baseline.
@@ -100,9 +126,9 @@ export async function writeGeneratedLayout(
 ) {
   if (!store || !targets.size || targets.size > 2048) throw new Error('Expected font assets and 1–2048 text layers');
   const fonts: EngineFont[] = [{ name: 'AdobeInvisFont', type: 0, script: 0 }];
-  const faces = new Map<string, { face: PointFont; index: number }>();
+  const faces = new Map<string, ReturnType<typeof readPointFont>>();
   const editors: Dictionary[] = [];
-  const expected: { text: LayerTextData; glyphLines: number[][] }[] = [];
+  const expected: { text: LayerTextData; glyphLines: number[][]; weight?: number }[] = [];
   const replacements = new Map<Layer, LayerTextData>();
   let units = 0;
   let lines = 0;
@@ -117,18 +143,25 @@ export async function writeGeneratedLayout(
       const matches = document.assets.fonts.filter(f => f.id === family || f.family === family);
       const asset = matches[0];
       if (!family || matches.length !== 1 || !asset?.sha256) throw new Error('Missing or ambiguous font asset');
-      let resolved = faces.get(asset.sha256);
-      if (!resolved) {
+      let font = faces.get(asset.sha256);
+      if (!font) {
         const bytes = (await store.get(asset.sha256))?.bytes;
         if (!bytes || sha256OfBytes(bytes) !== asset.sha256) throw new Error('Missing or changed font bytes');
-        const face = readPointFont(bytes);
-        if (fonts.some(f => f.name === face.name)) throw new Error('Ambiguous PostScript name ' + face.name);
-        resolved = { face, index: fonts.length };
-        fonts.push({ name: face.name, type: face.type, script: face.script });
-        faces.set(asset.sha256, resolved);
+        const parsed = readPointFont(bytes);
+        if (fonts.some(f => f.name === parsed.name)) throw new Error('Ambiguous PostScript name ' + parsed.name);
+        if (parsed.version && parsed.version.length > 1024) throw new Error('Excessive font version length');
+        font = parsed;
+        faces.set(asset.sha256, font);
       }
-      const { face, index: fontIndex } = resolved;
-      if (asset.postScriptName && asset.postScriptName !== face.name) throw new Error('Font PostScript name mismatch');
+      const { name, version, type, script } = font;
+      if (asset.postScriptName && asset.postScriptName !== name) throw new Error('Font PostScript name mismatch');
+      const face = font.instance(inputStyle?.fontWeight ?? asset.weight);
+      const weight = face.weight;
+      let fontIndex = fonts.findIndex(f => f.name === name && f.weight === weight);
+      if (fontIndex < 0) {
+        fontIndex = fonts.length;
+        fonts.push({ name, version, script, type, weight });
+      }
       const content = source.text.replace(/\r\n?/g, '\n');
       units += content.length;
       lines += content.split('\n').length;
@@ -137,14 +170,15 @@ export async function writeGeneratedLayout(
       const text: LayerTextData = {
         ...source, text: content, index, shapeType: 'point', orientation: 'horizontal',
         paragraphStyle: { ...source.paragraphStyle, autoHyphenate: false },
-        style: { ...source.style, font: fonts[fontIndex], fontSize: source.style?.fontSize ?? 16,
+        style: { ...source.style, font: { name, script, type }, fontSize: source.style?.fontSize ?? 16,
+          ...(weight !== undefined ? { fauxBold: false } : {}),
           tracking: source.style?.tracking ?? 0, ligatures: false, autoKerning: false, kerning: 0 }
       };
       const { editor, glyphLines, bounds } = compose(text, face, fontIndex, index);
       text.bounds = bounds;
       editors.push(editor);
       replacements.set(layer, text);
-      expected.push({ text, glyphLines });
+      expected.push({ text, glyphLines, weight });
     } catch (error) {
       throw new Error(node.id + ': ' + (error instanceof Error ? error.message : String(error)));
     }
@@ -164,12 +198,16 @@ export async function writeGeneratedLayout(
   if (written.engineData !== engineData) throw new Error('Generated Txt2 changed during write');
   const report = inspectPsdTextLayout(written);
   for (const [order, result] of report.layers.entries()) {
-    const { text, glyphLines } = expected[order];
-    if (result.index !== order || result.text !== text.text || result.styles[0].font !== text.style?.font?.name ||
+    const { text, glyphLines, weight } = expected[order];
+    if (report.version !== 13 || result.index !== order || result.text !== text.text ||
+        result.styles[0].font !== text.style?.font?.name ||
+        result.styles[0].designCoordinates?.[0] !== (weight === undefined ? undefined : weight / 65536) ||
         JSON.stringify(result.transform) !== JSON.stringify(text.transform) ||
         JSON.stringify(result.glyphLines) !== JSON.stringify(glyphLines)) {
       throw new Error('Generated text verification failed at ' + result.rawRef);
     }
   }
-  return { bytes, variableFonts: [...faces.values()].filter(item => item.face.variable).map(item => item.face.name) };
+  const variableFonts = fonts.flatMap((f, index) => f.weight === undefined ? [] :
+    [{ index, name: f.name, weight: f.weight / 65536 }]);
+  return { bytes, variableFonts };
 }

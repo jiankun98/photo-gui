@@ -17,6 +17,8 @@ export interface FontNames {
   subfamily?: string;
   /** nameID 4：完整名。 */
   fullName?: string;
+  /** nameID 5：字体版本，供 PSD 排版引擎核对字体。 */
+  version?: string;
   /** nameID 6：PostScript 名——设计工具匹配字体的主键。 */
   postScriptName?: string;
   /** nameID 16：排版族名（可变字体或多字重族时比 nameID 1 更准确）。 */
@@ -29,6 +31,7 @@ const NAME_IDS = {
   family: 1,
   subfamily: 2,
   fullName: 4,
+  version: 5,
   postScriptName: 6,
   typographicFamily: 16,
   typographicSubfamily: 17
@@ -88,6 +91,7 @@ export function readFontNames(bytes: Uint8Array): FontNames | undefined {
   const stringStorage = nameOffset + readUint16(bytes, nameOffset + 4);
   const out: FontNames = {};
   let postScriptPriority = -1;
+  let versionPriority = -1;
 
   for (let i = 0; i < count; i += 1) {
     const record = nameOffset + 6 + i * 12;
@@ -117,11 +121,18 @@ export function readFontNames(bytes: Uint8Array): FontNames | undefined {
 
     const trimmed = value.replace(/\0/g, '').trim();
     if (trimmed === '') continue;
-    if (key === 'postScriptName') {
-      // SimHei 等字体的本地化 nameID 6 可能是显示名。优先选用合法的 PostScript 标识符。
-      if (!/^[!-~]{1,63}$/.test(trimmed) || /[\[\](){}<>\/%]/.test(trimmed)) continue;
+    if (key === 'version' || key === 'postScriptName') {
       const languageId = readUint16(bytes, record + 4);
       const priority = platformId === 3 ? (languageId === 0x0409 ? 3 : 2) : platformId === 0 ? 1 : 0;
+      if (key === 'version') {
+        if (priority > versionPriority) {
+          out.version = trimmed;
+          versionPriority = priority;
+        }
+        continue;
+      }
+      // SimHei 等字体的本地化 nameID 6 可能是显示名。优先选用合法的 PostScript 标识符。
+      if (!/^[!-~]{1,63}$/.test(trimmed) || /[\[\](){}<>\/%]/.test(trimmed)) continue;
       if (priority > postScriptPriority) {
         out.postScriptName = trimmed;
         postScriptPriority = priority;

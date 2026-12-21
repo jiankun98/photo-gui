@@ -1473,10 +1473,11 @@ export async function exportPsd(
         const { writeGeneratedLayout } = await import('./generate-text-layout.js');
         const generated = await writeGeneratedLayout(psd, psb, document, ctx.store, ctx.textLayers);
         bytes = generated.bytes;
-        for (const name of generated.variableFonts) {
+        for (const { name, weight, index } of generated.variableFonts) {
           degraded.push({
-            feature: 'text.variable-font', strategy: 'default-instance',
-            message: name + ' uses default font advances. Variable axes are not applied.'
+            feature: 'text.variable-font', strategy: 'experimental-weight-axis',
+            path: 'Txt2/FontSet/' + index,
+            message: name + ' wght=' + weight + ' encoded in Txt2. TySh alone cannot preserve the axis. Verify weight after editing in Photoshop.'
           });
         }
       } else {

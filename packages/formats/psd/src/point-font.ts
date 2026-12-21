@@ -1,7 +1,8 @@
 import { readFontMetrics, readFontNames } from '@canvas-gui/formats-shared';
+import { pointWeight } from './point-weight.js';
 
-// Limited to one Unicode scalar per glyph. No GSUB/GPOS, variable-axis interpolation
-// or fallback across faces. Reject missing glyphs rather than writing .notdef.
+// Limited to one Unicode scalar per glyph. No GSUB/GPOS or fallback across faces.
+// Reject missing glyphs rather than writing .notdef.
 function unicodeMap(cmap: DataView) {
   const count = cmap.getUint16(2);
   let selected = -1;
@@ -61,7 +62,8 @@ function unicodeMap(cmap: DataView) {
 }
 
 export function readPointFont(bytes: Uint8Array) {
-  const name = readFontNames(bytes)?.postScriptName;
+  const names = readFontNames(bytes);
+  const name = names?.postScriptName;
   const metrics = readFontMetrics(bytes);
   if (!name || !metrics || metrics.ascent <= 0 || metrics.descent < 0) throw new Error('Expected a named SFNT font');
   const sfnt = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -88,16 +90,44 @@ export function readPointFont(bytes: Uint8Array) {
     widths.byteLength < advances * 4 + (glyphCount - advances) * 2) throw new Error('Invalid font metrics');
   const lookup = unicodeMap(table('cmap'));
   const cjk = lookup(0x4e00) !== 0;
-  function glyph(cp: number) {
+  const head = table('head');
+  const os = tables.get('OS/2');
+  const em = (value: number) => Math.round(value / units * 65536) / 65536;
+  const typoTop = os && os.byteLength >= 72 ? em(os.getInt16(68)) : 0;
+  const typoBottom = os && os.byteLength >= 72 ? -em(os.getInt16(70)) : 0;
+  const extent = head.byteLength >= 40 ? -em(head.getInt16(38)) : 0;
+  // In the 2026 CJK samples the inner line metrics match the default h/p
+  // outline extents. These are estimates; no gvar outline interpolation.
+  function outline(cp: number, field: number) {
+    const loca = tables.get('loca'), glyf = tables.get('glyf');
     const id = lookup(cp);
-    if (!id || id >= glyphCount) throw new Error(name + ' lacks U+' + cp.toString(16).toUpperCase());
-    return { id, advance: widths.getUint16(4 * Math.min(id, advances - 1)) / units };
+    if (!id || id >= glyphCount || !loca || !glyf || head.byteLength < 52) return 0;
+    const offset = (i: number) => head.getInt16(50) ? loca.getUint32(4 * i) : 2 * loca.getUint16(2 * i);
+    const start = offset(id);
+    if (offset(id + 1) < start + 10) return 0;
+    return em(glyf.getInt16(start + field));
   }
-  return {
-    name, glyph, ...metrics, variable: tables.has('fvar'),
-    script: cjk ? 3 : 0,
-    type: tables.has('CFF ') || tables.has('CFF2') ? (cjk ? 2 : 0) : 1
-  };
+  const innerAscent = (cjk && outline(104, 8)) || typoTop || metrics.ascent;
+  const innerDescent = (cjk && -outline(112, 4)) || typoBottom || metrics.descent;
+  // Measured baseline-to-top ratio for the Arial 7.07 control, not a
+  // general Latin ascender rule. Other Latin fonts keep their hhea ascent.
+  const arial = name === 'ArialMT' && names.version === 'Version 7.07' && units === 2048;
+  const ascent = arial ? 1757.5 / units : (cjk && typoTop) || metrics.ascent;
+  const descent = extent > 0 ? extent : metrics.descent;
+  if (!(ascent > 0 && innerAscent > 0 && innerDescent >= 0)) throw new Error('Invalid line metrics');
+  function instance(requested?: number) {
+    const weight = pointWeight(tables, glyphCount, requested);
+    function glyph(cp: number) {
+      const id = lookup(cp);
+      if (!id || id >= glyphCount) throw new Error(name + ' lacks U+' + cp.toString(16).toUpperCase());
+      const width = widths.getUint16(4 * Math.min(id, advances - 1)) + (weight?.delta(id) ?? 0);
+      if (width < 0 || width > 65535) throw new Error('Invalid glyph advance');
+      return { id, advance: em(width) };
+    }
+    return { glyph, weight: weight?.fixed, ascent, descent, innerAscent, innerDescent };
+  }
+  return { name, version: names.version, instance, script: cjk ? 3 : 0,
+    type: tables.has('CFF ') || tables.has('CFF2') ? (cjk ? 2 : 0) : 1 };
 }
 
-export type PointFont = ReturnType<typeof readPointFont>;
+export type PointFont = ReturnType<ReturnType<typeof readPointFont>['instance']>;

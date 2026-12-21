@@ -20,12 +20,12 @@ interface LayoutNode {
   6?: LayoutNode[];
   10?: number;
   5?: number[];
-  21?: { 0: number[] };
+  21?: { 0: number[]; 1?: number[]; 2?: number[] };
 }
 interface NativeLayout {
   98: { 0: number };
   0: {
-    1: { 0: { 0: { 0: { 0: string } } }[] };
+    1: { 0: { 0: { 0: { 0: string; 4?: number[] } } }[] };
     5?: { 0: { 0: { 6?: CharacterStyle } }[] };
     8: { 0: unknown[] };
   };
@@ -70,6 +70,12 @@ function glyphLines(roots: LayoutNode[], index: number) {
     if (node[99] === '/G') {
       const ids = node[21]?.[0] ?? node[5];
       check(line && Array.isArray(ids), 'Unknown Txt2 glyph layout at ' + index);
+      const xs = node[21]?.[1], ys = node[21]?.[2];
+      if (xs !== undefined || ys !== undefined) {
+        check(Array.isArray(xs) && xs.length === ids.length + 1 && xs.every(Number.isFinite) &&
+          Array.isArray(ys) && (ys.length === 1 || ys.length === xs.length) && ys.every(Number.isFinite),
+          'Invalid Txt2 glyph positions at ' + index);
+      }
       for (const id of ids) {
         check(Number.isInteger(id) && id >= 0, 'Invalid Txt2 glyph at ' + index);
         line.push(id);
@@ -178,7 +184,13 @@ export function inspectPsdTextLayout(psd: Psd) {
       const tracking = property(8);
       check(fontSize === undefined || (Number.isFinite(fontSize) && fontSize > 0), 'Invalid Txt2 font size');
       check(tracking === undefined || Number.isFinite(tracking), 'Invalid Txt2 tracking');
-      return { length: run[1], font, fontSize, tracking };
+      const axes = raw[0][1][0][fontId!][0][0][4];
+      if (axes !== undefined) {
+        check(Array.isArray(axes) && axes.every(v => Number.isInteger(v) && v >= -2147483648 && v <= 2147483647),
+          'Invalid Txt2 design coordinates at ' + rawRef);
+      }
+      return { length: run[1], font, fontSize, tracking,
+        ...(axes ? { designCoordinates: axes.map(v => v / 65536) } : {}) };
     });
     checkStyles(text, styles);
     const transform = text.transform;
@@ -222,8 +234,9 @@ export async function writeWithNativeLayout(
     remaining.delete(ref.rawRef);
     ids.add(layer.id);
     const text = layer.text;
+    check(!text.substitutesUsed, 'TySh substitutesUsed for ' + text.style?.font?.name + ' at ' + ref.rawRef);
     check(text.shapeType === 'point' && text.orientation === 'horizontal' && !text.textPath?.data.type && !text.textOnPath &&
-      (!text.warp || text.warp.style === 'none') && !text.substitutesUsed, 'Unsupported text shape or font on ' + node.id);
+      (!text.warp || text.warp.style === 'none'), 'Unsupported text shape on ' + node.id);
     const font = text.style?.font?.name;
     check(font && target.text?.style?.font?.name === font &&
       !text.styleRuns?.some(run => run.style.font && run.style.font.name !== font), 'Unsupported font change on ' + node.id);
@@ -260,8 +273,12 @@ export async function writeWithNativeLayout(
   check(written.engineData === original.engineData && actual.size === expected.size, 'Txt2 round-trip failed');
   for (const [ref, layer] of expected) {
     const result = actual.get(ref);
-    check(result && result.id === layer.id && JSON.stringify(result.text) === JSON.stringify(layer.text),
-      'TySh round-trip failed at ' + ref);
+    check(result && result.id === layer.id && result.text && layer.text, 'TySh layer mismatch at ' + ref);
+    if (JSON.stringify(result.text) !== JSON.stringify(layer.text)) {
+      const keys = new Set([...Object.keys(layer.text), ...Object.keys(result.text)] as (keyof LayerTextData)[]);
+      const fields = [...keys].filter(k => JSON.stringify(layer.text![k]) !== JSON.stringify(result.text![k]));
+      throw new Error('TySh round-trip failed at ' + ref + ' (' + (fields.join(', ') || 'field order') + ')');
+    }
   }
   return output;
 }
