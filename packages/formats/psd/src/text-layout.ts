@@ -1,0 +1,262 @@
+import { readPsd, writePsdUint8Array, type Layer, type LayerTextData, type Psd } from 'ag-psd';
+import { parseEngineData } from 'ag-psd/dist/engineData.js';
+import { sha256OfBytes } from '@canvas-gui/core/schema';
+import { textPreviewSignature, type AssetStore, type UddDocument, type UddTextNode } from '@canvas-gui/document';
+import { boundsOfLayer, ensureReaderHooks, parseTextRuns } from './importer.js';
+
+// Numeric dictionaries in document EngineData (Txt2), distinct from per-layer TySh.
+// Only interpret fields checked below. Keep the original bytes for all other fields.
+interface CharacterStyle {
+  0?: number; // FontSet index
+  1?: number; // font size
+  8?: number; // tracking, in thousandths of an em
+}
+interface Run {
+  0: { 0: { 5?: number; 6?: CharacterStyle } };
+  1: number;
+}
+interface LayoutNode {
+  99: string;
+  6?: LayoutNode[];
+  10?: number;
+  5?: number[];
+  21?: { 0: number[] };
+}
+interface NativeLayout {
+  98: { 0: number };
+  0: {
+    1: { 0: { 0: { 0: { 0: string } } }[] };
+    5?: { 0: { 0: { 6?: CharacterStyle } }[] };
+    8: { 0: unknown[] };
+  };
+  1: {
+    1: {
+      0: { 0: string; 5: { 0: Run[] }; 6: { 0: Run[] } };
+      1: { 0: { 0: number }[]; 2: LayoutNode[] };
+    }[];
+    2?: CharacterStyle;
+  };
+}
+
+function check(valid: unknown, message: string): asserts valid {
+  if (!valid) throw new Error(message);
+}
+
+function textLayers(psd: Psd) {
+  const entries = new Map<string, Layer>();
+  function visit(layers: Layer[], prefix: string) {
+    layers.forEach((layer, i) => {
+      const ref = prefix + '/' + i;
+      if (layer.text) entries.set(ref, layer);
+      if (layer.children) visit(layer.children, ref + '/children');
+    });
+  }
+  visit(psd.children ?? [], 'layers');
+  return entries;
+}
+
+function glyphLines(roots: LayoutNode[], index: number) {
+  const lines: number[][] = [];
+  let frames = 0;
+  function visit(node: LayoutNode, line?: number[]) {
+    if (node[99] === '/F') {
+      check(node[10] === index, 'Txt2 layout frame mismatch at ' + index);
+      frames++;
+    }
+    if (node[99] === '/L') {
+      line = [];
+      lines.push(line);
+    }
+    if (node[99] === '/G') {
+      const ids = node[21]?.[0] ?? node[5];
+      check(line && Array.isArray(ids), 'Unknown Txt2 glyph layout at ' + index);
+      for (const id of ids) {
+        check(Number.isInteger(id) && id >= 0, 'Invalid Txt2 glyph at ' + index);
+        line.push(id);
+      }
+      return;
+    }
+    if (Array.isArray(node[6])) for (const child of node[6]) visit(child, line);
+  }
+  for (const root of roots) visit(root);
+  check(frames === 1 && lines.some(line => line.length), 'Incomplete Txt2 layout at ' + index);
+  return lines;
+}
+
+interface StyleSpan {
+  length: number;
+  font: string;
+  fontSize?: number;
+  tracking?: number;
+}
+
+// TySh may split runs at kerning/color changes. Compare overlapping spans in UTF-16
+// code units, excluding the extra terminal CR in Txt2.
+function checkStyles(text: LayerTextData, runs: StyleSpan[]) {
+  const styles = text.styleRuns?.length ? text.styleRuns : [{ length: text.text.length, style: text.style }];
+  let offset = 0;
+  let run = 0;
+  let end = runs[0].length;
+  for (const style of styles) {
+    const font = style.style?.font?.name ?? text.style?.font?.name;
+    const fontSize = style.style?.fontSize ?? text.style?.fontSize;
+    const tracking = style.style?.tracking ?? text.style?.tracking;
+    const limit = offset + style.length;
+    check(Number.isInteger(style.length) && style.length > 0 && limit <= text.text.length, 'Invalid TySh run');
+    while (offset < limit) {
+      if (offset === end) {
+        run++;
+        check(run < runs.length, 'Incomplete Txt2 style runs');
+        end += runs[run].length;
+      }
+      const native = runs[run];
+      check(font === native.font, 'TySh/Txt2 font mismatch at ' + text.index);
+      if (fontSize !== undefined) {
+        check(native.fontSize !== undefined && Math.abs(fontSize - native.fontSize) < 1e-4,
+          'TySh/Txt2 font size mismatch at ' + text.index);
+      }
+      if (tracking !== undefined) check(tracking === native.tracking, 'TySh/Txt2 tracking mismatch at ' + text.index);
+      offset = Math.min(limit, end);
+    }
+  }
+  check(offset === text.text.length, 'Incomplete TySh style runs');
+}
+
+/** Inspect an ag-psd document. Throws on missing, unsupported or inconsistent layout data. */
+export function inspectPsdTextLayout(psd: Psd) {
+  check(psd.engineData, 'Missing document Txt2');
+  check(psd.engineData.length <= 64 * 1024 * 1024, 'Txt2 exceeds inspection limit');
+  const binary = atob(psd.engineData);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < bytes.length; i++) bytes[i] = binary.charCodeAt(i);
+  const raw: NativeLayout = parseEngineData(bytes, {
+    totalMemoryLimit: 64 * 1024 * 1024,
+    log: () => { throw new Error('Malformed Txt2'); }
+  });
+  const version = raw?.[98]?.[0];
+  check(version === 7 || version === 14, 'Unsupported Txt2 version ' + version);
+  check(Array.isArray(raw[0]?.[1]?.[0]) && raw[0]?.[8] && raw[1], 'Incomplete Txt2 resources');
+  const fonts = raw[0][1][0].map(record => record[0][0][0]);
+  const editors = raw[1][1];
+  const frames = raw[0][8][0];
+  const layers = textLayers(psd);
+  check(layers.size > 0 && Array.isArray(editors) && Array.isArray(frames) && editors.length === layers.size &&
+    frames.length === layers.size, 'Txt2 editor/frame count mismatch');
+  const used = new Set<number>();
+  const records = Array.from(layers, ([rawRef, layer]) => {
+    const text = layer.text!;
+    const index = text.index;
+    check(index !== undefined && Number.isInteger(index) && editors[index] && !used.has(index),
+      'Invalid or duplicate TextIndex at ' + rawRef);
+    used.add(index);
+    const { 0: editor, 1: layout } = editors[index];
+    const content = editor[0];
+    check(content === text.text.replace(/\r\n?|\n/g, '\r') + '\r', 'TySh/Txt2 text mismatch at ' + rawRef);
+    check(frames[index] && Array.isArray(layout?.[0]) && layout[0].length === 1 &&
+      layout[0][0][0] === index && Array.isArray(layout[2]),
+      'Invalid Txt2 frame at ' + rawRef);
+    function checkedRuns(runs: Run[]) {
+      check(Array.isArray(runs) && runs.every(r => Number.isInteger(r[1]) && r[1] > 0) &&
+        runs.reduce((n, r) => n + r[1], 0) === content.length, 'Invalid Txt2 run lengths at ' + rawRef);
+      return runs;
+    }
+    const paragraphs = checkedRuns(editor[5][0]).map(run => run[1]);
+    const styles = checkedRuns(editor[6][0]).map(run => {
+      const style = run[0][0];
+      const base = style[5] === undefined ? undefined : raw[0][5]?.[0][style[5]];
+      check(style[5] === undefined || (Number.isInteger(style[5]) && base), 'Unknown Txt2 style at ' + rawRef);
+      const property = (key: keyof CharacterStyle) => style[6]?.[key] ?? base?.[0][6]?.[key] ?? raw[1][2]?.[key];
+      const fontId = property(0);
+      const font = fontId === undefined ? undefined : fonts[fontId];
+      check(Number.isInteger(fontId) && typeof font === 'string' && font.length, 'Unknown Txt2 font at ' + rawRef);
+      const fontSize = property(1);
+      const tracking = property(8);
+      check(fontSize === undefined || (Number.isFinite(fontSize) && fontSize > 0), 'Invalid Txt2 font size');
+      check(tracking === undefined || Number.isFinite(tracking), 'Invalid Txt2 tracking');
+      return { length: run[1], font, fontSize, tracking };
+    });
+    checkStyles(text, styles);
+    const transform = text.transform;
+    check(transform?.length === 6 && transform.every(Number.isFinite), 'Invalid TySh transform at ' + rawRef);
+    return { rawRef, nativeId: layer.id, name: layer.name, index, text: text.text, transform,
+      paragraphs, styles, glyphLines: glyphLines(layout[2], index) };
+  });
+  return { version, fonts, layers: records };
+}
+
+function readLayoutDocument(bytes: Uint8Array, includePixels = false) {
+  if (includePixels) ensureReaderHooks();
+  return readPsd(bytes, {
+    useImageData: true, skipLayerImageData: !includePixels, skipCompositeImageData: true, skipThumbnail: true,
+    skipLinkedFilesData: true, totalMemoryLimit: 512 * 1024 * 1024
+  });
+}
+
+/** Txt2 is document-wide. Write on a separate tree so any failure can fall back to plain TySh. */
+export async function writeWithNativeLayout(
+  psd: Psd, psb: boolean, document: UddDocument, store: AssetStore | undefined, targets: Map<Layer, UddTextNode>
+) {
+  const source = document.source;
+  check(source?.format === 'psd' && source.originalRef, 'Requires an original PSD');
+  const bytes = (await store?.get(source.originalRef))?.bytes;
+  check(bytes && sha256OfBytes(bytes) === source.sha256, 'Missing or altered source PSD');
+  const original = readLayoutDocument(bytes, true);
+  check(original.bitsPerChannel === 8 && original.colorMode === 3, 'Requires an 8-bit RGB source');
+  check(original.width === psd.width && original.height === psd.height, 'Canvas dimensions changed');
+  inspectPsdTextLayout(original);
+  const remaining = textLayers(original);
+  check(remaining.size === targets.size, 'Text layer count changed');
+  const ids = new Set<number>();
+  const bindings = new Map<Layer, Layer>();
+  for (const [target, node] of targets) {
+    const ref = node.source;
+    check(ref?.format === 'psd' && ref.rawRef && !ref.dirty, 'Missing or edited source on ' + node.id);
+    const layer = remaining.get(ref.rawRef);
+    check(layer?.text && layer.id !== undefined && !ids.has(layer.id) && String(layer.id) === ref.nativeId,
+      'Ambiguous source text layer on ' + node.id);
+    remaining.delete(ref.rawRef);
+    ids.add(layer.id);
+    const text = layer.text;
+    check(text.shapeType === 'point' && text.orientation === 'horizontal' && !text.textPath?.data.type && !text.textOnPath &&
+      (!text.warp || text.warp.style === 'none') && !text.substitutesUsed, 'Unsupported text shape or font on ' + node.id);
+    const font = text.style?.font?.name;
+    check(font && target.text?.style?.font?.name === font &&
+      !text.styleRuns?.some(run => run.style.font && run.style.font.name !== font), 'Unsupported font change on ' + node.id);
+    const [a, b] = text.transform!;
+    const angle = Math.atan2(b, a) * 180 / Math.PI;
+    const signature = textPreviewSignature(parseTextRuns(layer), boundsOfLayer(layer), Math.abs(angle) > 1e-4 ? angle : 0);
+    check(!node.transform?.matrix && target.imageData && node.text.preview?.signature === signature &&
+      textPreviewSignature(node.text.runs, node.frame, node.transform?.rotation) === signature &&
+      target.left === layer.left && target.top === layer.top && target.right === layer.right && target.bottom === layer.bottom,
+      'Text, transform or preview changed on ' + node.id);
+    const pixels = layer.imageData?.data;
+    const preview = target.imageData.data;
+    check(pixels && pixels.length === preview.length, 'Missing source preview on ' + node.id);
+    for (let i = 0; i < preview.length; i++) {
+      if (pixels[i] !== preview[i]) throw new Error('Preview pixels changed on ' + node.id);
+    }
+    bindings.set(target, layer);
+  }
+  function copy(target: Layer): Layer {
+    const sourceLayer = bindings.get(target);
+    if (sourceLayer) return { ...target, text: sourceLayer.text, id: sourceLayer.id };
+    return target.children ? { ...target, children: target.children.map(copy) } : { ...target };
+  }
+  const resolutionInfo = original.imageResources?.resolutionInfo;
+  const candidate: Psd = {
+    ...psd, children: psd.children?.map(copy), engineData: original.engineData,
+    ...(resolutionInfo ? { imageResources: { ...psd.imageResources, resolutionInfo } } : {})
+  };
+  const expected = textLayers(candidate);
+  check(expected.size === targets.size, 'Unexpected output text layers');
+  const output = writePsdUint8Array(candidate, { generateThumbnail: false, psb });
+  const written = readLayoutDocument(output);
+  const actual = textLayers(written);
+  check(written.engineData === original.engineData && actual.size === expected.size, 'Txt2 round-trip failed');
+  for (const [ref, layer] of expected) {
+    const result = actual.get(ref);
+    check(result && result.id === layer.id && JSON.stringify(result.text) === JSON.stringify(layer.text),
+      'TySh round-trip failed at ' + ref);
+  }
+  return output;
+}

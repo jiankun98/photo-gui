@@ -60,7 +60,7 @@ const MIME = 'image/vnd.adobe.photoshop';
 
 let readerHooksReady = false;
 
-function ensureReaderHooks(): void {
+export function ensureReaderHooks(): void {
   if (readerHooksReady) return;
   initializeCanvas(
     (width: number, height: number) => {
@@ -200,7 +200,7 @@ function normalizePixels(pixelData: PixelData): Uint8ClampedArray | undefined {
   return undefined;
 }
 
-function boundsOfLayer(layer: Layer): UddFrame {
+export function boundsOfLayer(layer: Layer): UddFrame {
   const left = typeof layer.left === 'number' ? layer.left : 0;
   const top = typeof layer.top === 'number' ? layer.top : 0;
   const right = typeof layer.right === 'number' ? layer.right : left;
@@ -258,7 +258,7 @@ function parsePsdTextStyle(value: TextStyle | undefined, paragraph?: { justifica
   return style;
 }
 
-function parseTextRuns(layer: Layer): UddTextRun[] {
+export function parseTextRuns(layer: Layer): UddTextRun[] {
   const text = layer.text;
   if (!text) return [];
   const content = text.text;

@@ -37,6 +37,7 @@ import {
   type UddNode,
   type UddShadowEffect,
   type UddStroke,
+  type UddTextNode,
   type UddTextStyle
 } from '@canvas-gui/document';
 import {
@@ -49,6 +50,7 @@ import {
   type ExportOptions,
   type ExportResult
 } from '@canvas-gui/formats-shared';
+import { writeWithNativeLayout } from './text-layout.js';
 
 export const PSD_EXPORTER_ID = '@canvas-gui/formats-psd';
 export const PSD_EXPORTER_VERSION = '0.1.0';
@@ -86,7 +88,13 @@ const PSD_BLEND_MODES = new Set([
   'luminosity'
 ]);
 
+export interface PsdExportOptions extends ExportOptions {
+  /** Experimental. Reuse validated Txt2 only for unchanged native PSD point text. */
+  preserveNativeTextLayout?: boolean;
+}
+
 interface ExportCtx {
+  textLayers?: Map<Layer, UddTextNode>;
   document: UddDocument;
   store: AssetStore | undefined;
   errors: CgErrorShape[];
@@ -1066,7 +1074,7 @@ async function convertNode(
         nodeId: node.id
       });
     }
-    return {
+    const layer: Layer = {
       ...base,
       ...preview,
       name: node.name,
@@ -1078,6 +1086,8 @@ async function convertNode(
         ...(paragraphStyle ? { paragraphStyle } : {})
       }
     };
+    ctx.textLayers?.set(layer, node);
+    return layer;
   }
 
   if (node.kind === 'image') {
@@ -1302,7 +1312,7 @@ async function convertNode(
 
 export async function exportPsd(
   document: UddDocument,
-  options: ExportOptions = {}
+  options: PsdExportOptions = {}
 ): Promise<Result<ExportResult>> {
   const validation = validateUddDocument(document);
   if (!validation.ok) return failResult<ExportResult>(validation.errors, validation.warnings);
@@ -1374,6 +1384,7 @@ export async function exportPsd(
   }
 
   const ctx: ExportCtx = {
+    textLayers: options.preserveNativeTextLayout ? new Map() : undefined,
     document,
     store: options.assets,
     errors,
@@ -1452,9 +1463,21 @@ export async function exportPsd(
       warnings.push(formatError(STAGE, 'PSD_EXPORT_COMPOSITE_INVALID', 'Composite PNG is invalid or does not match the selected canvas'));
     }
   }
-  let bytes: Uint8Array;
+  let bytes: Uint8Array | undefined;
+  if (ctx.textLayers?.size) {
+    try {
+      if (originX || originY) throw new Error('Canvas origin changed');
+      bytes = await writeWithNativeLayout(psd, psb, document, ctx.store, ctx.textLayers);
+    } catch (error) {
+      degraded.push({
+        feature: 'text.native-layout',
+        strategy: 'omit',
+        message: 'Skipped document Txt2: ' + (error instanceof Error ? error.message : String(error))
+      });
+    }
+  }
   try {
-    bytes = writePsdUint8Array(psd, { generateThumbnail: false, psb });
+    bytes ??= writePsdUint8Array(psd, { generateThumbnail: false, psb });
   } catch (error) {
     return failResult<ExportResult>([
       formatError(STAGE, 'PSD_EXPORT_WRITE_FAILED', `PSD writing failed: ${(error as Error).message}`)
