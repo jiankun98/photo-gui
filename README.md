@@ -54,6 +54,8 @@ Canvas 节点需要执行包内脚本，默认跳过并记录在 `unsupported`�
 pnpm cg convert --input ./poster.cgpkg --to psd --output ./poster.psd --rasterize --execute-canvas-scripts --report ./report.json
 ```
 
+若 Photoshop 提示“字体在系统上，但需要更新版面”，请在副本上执行“文字 → 更新所有文字图层”，检查排版后另存。Windows 用户也可试用 [Photoshop 后处理脚本](后续解决方案评估.md)，原有导出命令不依赖 Photoshop。
+
 ## 浏览器工作台
 
 ```bash
