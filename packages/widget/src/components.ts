@@ -102,7 +102,7 @@ export function bindFontAlias(fontFamily: string | undefined, fontAssetId: strin
   return `"${alias}", ${fontFamily}`;
 }
 
-/** Default text `style` values (docs/03-scene-format.md §5.2). */
+/** Default text style values for a bound font asset. */
 export function textStyleDefaults(
   fontAssetId: string,
   font: { weight?: number; style?: 'normal' | 'italic' } = {}

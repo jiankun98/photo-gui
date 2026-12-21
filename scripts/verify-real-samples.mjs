@@ -3,7 +3,7 @@
  *
  * 用途：
  *   1. 从 ag-psd / sketch-hq 官方测试目录下载真实样本（不提交到仓库）；
- *   2. 校验 SHA-256，确认样本与 docs/research/07-poc-results.md 记录一致；
+ *   2. 校验样本与脚本内记录的 SHA-256 一致；
  *   3. 通过 `cg convert` CLI 执行 PSD -> Sketch -> PSD 链式转换，以及 PSD -> Figma bridge JSON；
  *   4. 把每个产物回读（重新导入 UDD），确认仍可解析；
  *   5. 输出结构化 JSON 报告，便于归档与复核。
@@ -31,7 +31,7 @@ const execFileAsync = promisify(execFile);
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const cliMain = path.join(repoRoot, 'packages/agent/dist/cli/main.js');
 
-/** 官方样本清单：来源、URL 与 docs/research/07-poc-results.md 记录的 SHA-256。 */
+/** 官方样本清单，包含来源、下载地址与预期 SHA-256。 */
 const SAMPLES = [
   {
     name: 'test.psd',
