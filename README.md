@@ -12,11 +12,19 @@ pnpm build
 pnpm cg --help
 ```
 
-创建工作区，添加一个矩形并检查场景。
+创建工作区。将下面的内容保存为 `demo-box.json`，即可添加矩形并检查场景。
+
+```json
+{
+  "id": "hero-box",
+  "frame": { "x": 40, "y": 40, "width": 320, "height": 160 },
+  "style": { "backgroundColor": "#2367dd", "borderRadius": "12px" }
+}
+```
 
 ```bash
 pnpm cg project create --directory ./demo-project --width 800 --height 600 --background "#ffffff"
-pnpm cg node add --project ./demo-project --type box --input-file examples/box-node.json
+pnpm cg node add --project ./demo-project --type box --input-file ./demo-box.json
 pnpm cg validate --project ./demo-project
 ```
 
@@ -31,9 +39,9 @@ pnpm cg preview --package ./demo.cgpkg
 ## 转换设计文件
 
 ```bash
-pnpm cg convert --input examples/sample-poster.psd --to sketch --output ./output/poster.sketch --report ./output/report.json
-pnpm cg convert --input examples/sample-poster.sketch --to psd --output ./output/poster.psd
-pnpm cg convert --input examples/sample-poster.psd --to figma --output ./output/poster.figma.json
+pnpm cg convert --input ./input.psd --to sketch --output ./output/poster.sketch --report ./output/report.json
+pnpm cg convert --input ./input.sketch --to psd --output ./output/poster.psd
+pnpm cg convert --input ./input.psd --to figma --output ./output/poster.figma.json
 ```
 
 支持 PSD/PSB、Sketch、Figma 桥接 JSON 和 `.cgpkg` 之间的转换。Figma JSON 可通过 `packages/formats/figma/plugin/manifest.json` 对应的开发插件导入或导出。原生 `.fig` 文件不受支持。
@@ -92,4 +100,4 @@ pnpm web:typecheck
 pnpm web:build
 ```
 
-渲染相关测试需要可用的 Chromium。示例文件位于 `examples/`，其中 `sample-poster.*` 可用于体验格式转换，`minimal-scene.json` 展示场景字段结构。
+测试需要本地 `tests/` 目录，渲染测试还需要 Chromium。`tests/`、`examples/` 和 `artifacts/` 由本地保存，不随仓库分发。

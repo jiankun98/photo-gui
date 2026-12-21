@@ -1,6 +1,0 @@
-{
-  "id": "hero-box",
-  "name": "示例卡片",
-  "frame": { "x": 40, "y": 40, "width": 320, "height": 160 },
-  "style": { "backgroundColor": "#2367dd", "borderRadius": "12px" }
-}

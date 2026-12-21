@@ -6,8 +6,8 @@
 import { readFile, writeFile } from 'node:fs/promises';
 import { convertDesign } from '@canvas-gui/formats-convert';
 
-const input = new Uint8Array(await readFile('examples/sample-poster.psd'));
-const result = await convertDesign(input, { to: 'sketch', fileName: 'sample-poster.psd' });
+const input = new Uint8Array(await readFile('input.psd'));
+const result = await convertDesign(input, { to: 'sketch', fileName: 'input.psd' });
 if (!result.ok || !result.data) throw new Error(JSON.stringify(result.errors));
 await writeFile('poster.sketch', result.data.bytes);
 console.log(result.data.unsupported, result.data.degraded);
