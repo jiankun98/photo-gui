@@ -48,6 +48,12 @@ pnpm cg convert --input ./input.psd --to figma --output ./output/poster.figma.js
 
 复杂效果和字体可能影响显示，请查看转换报告中的 `warnings`、`unsupported` 和 `degraded`。从 `.cgpkg` 转出时可使用 `--rasterize` 处理复杂节点，并为 PSD 生成文字预览。配合 `--rasterize-text` 可输出分层位图文字，文字随后无法作为文本编辑。保留文字属性时，编辑可能需要安装原字体。
 
+Canvas 节点需要执行包内脚本，默认跳过并记录在 `unsupported`。确认来源可信后可加上 `--execute-canvas-scripts`，将 Canvas 内容渲染为位图层，同时保留文字可编辑性。
+
+```bash
+pnpm cg convert --input ./poster.cgpkg --to psd --output ./poster.psd --rasterize --execute-canvas-scripts --report ./report.json
+```
+
 ## 浏览器工作台
 
 ```bash

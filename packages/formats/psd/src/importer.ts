@@ -681,7 +681,8 @@ async function convertLayer(
     if (Array.isArray(transform) && transform.length >= 6) {
       const [a, b, c, d] = transform;
       if (Math.abs(a - 1) > 1e-4 || Math.abs(d - 1) > 1e-4 || Math.abs(c) > 1e-4 || Math.abs(b) > 1e-4) {
-        rotation = (Math.atan2(b, a) * 180) / Math.PI;
+        const angle = (Math.atan2(b, a) * 180) / Math.PI;
+        if (Math.abs(angle) > 1e-4) rotation = angle;
         if (Math.abs(Math.hypot(a, b) - 1) > 1e-3 || Math.abs(Math.hypot(c, d) - 1) > 1e-3) {
           ctx.degraded.push({
             feature: 'text.transform.scale',
@@ -700,9 +701,9 @@ async function convertLayer(
       ...common,
       kind: 'text',
       frame: textFrame,
-      ...(rotation && Math.abs(rotation) > 1e-4 ? { transform: { rotation } } : {}),
+      ...(rotation ? { transform: { rotation } } : {}),
       text: { runs, ...(preview ? { preview: { assetId: preview.id, frame,
-        signature: textPreviewSignature(runs, textFrame) } } : {}) }
+        signature: textPreviewSignature(runs, textFrame, rotation) } } : {}) }
     };
   }
 

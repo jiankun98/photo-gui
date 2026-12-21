@@ -342,13 +342,27 @@ function textStyleFromUdd(
   if (style?.fontStyle === 'italic') result.fauxItalic = true;
   if (typeof style?.fontWeight === 'number' && style.fontWeight >= 600) result.fauxBold = true;
   if (typeof style?.letterSpacing === 'number' && style.fontSize && style.fontSize > 0) {
-    result.tracking = (style.letterSpacing / style.fontSize) * 1000;
+    // Photoshop expects integer thousandths of an em. Fractional tracking can break text edits.
+    result.tracking = Math.round((style.letterSpacing / style.fontSize) * 1000);
   }
   if (typeof style?.lineHeight === 'number' && style.lineHeight > 0) {
     result.leading = style.lineHeight;
     result.autoLeading = false;
   }
   return result;
+}
+
+function textTransform(frame: UddFrame, anchorX: number, baseline: number, rotation = 0): number[] {
+  if (!rotation) return [1, 0, 0, 1, anchorX, frame.y + baseline];
+  // Rotate the point-text baseline anchor about the same frame center as the preview.
+  const radians = rotation * Math.PI / 180;
+  const cos = Math.cos(radians);
+  const sin = Math.sin(radians);
+  const cx = frame.x + frame.width / 2;
+  const cy = frame.y + frame.height / 2;
+  const dx = anchorX - cx;
+  const dy = baseline - frame.height / 2;
+  return [cos, sin, -sin, cos, cx + cos * dx - sin * dy, cy + sin * dx + cos * dy];
 }
 
 function paragraphStyleFromUdd(style: UddTextStyle | undefined): ParagraphStyle | undefined {
@@ -1031,7 +1045,8 @@ async function convertNode(
       });
     }
     let preview: Partial<Layer> | undefined;
-    if (node.text.preview?.signature === textPreviewSignature(runs, node.frame)) {
+    const rotation = node.transform?.rotation;
+    if (node.text.preview?.signature === textPreviewSignature(runs, node.frame, rotation)) {
       const asset = ctx.document.assets.images.find((item) => item.id === node.text.preview!.assetId);
       if (asset?.width && asset.height && asset.width * asset.height <= MAX_PREVIEW_PIXELS) {
         const data = await getAssetPixels(ctx, asset, node.id);
@@ -1057,7 +1072,7 @@ async function convertNode(
       name: node.name,
       text: {
         text,
-        transform: [1, 0, 0, 1, anchorX, frame.y + baseline],
+        transform: textTransform(frame, anchorX, baseline, rotation),
         style: baseStyle,
         ...(styleRuns ? { styleRuns } : {}),
         ...(paragraphStyle ? { paragraphStyle } : {})
@@ -1470,7 +1485,7 @@ export const psdExporter = {
     notes: [
       'Rebuilds PSD/PSB layers from UDD using ag-psd writePsdUint8Array.',
       'Text layers, pixel images, groups, vector masks/fills, shadows and opacity are mapped; ellipse/vector preview semantics and advanced effects are reported as degraded.',
-      'Photoshop real-app open verification is still pending.'
+      'Editable text requires installed fonts. Tracking is rounded to integer thousandths of an em for Photoshop.'
     ]
   },
   export: exportPsd

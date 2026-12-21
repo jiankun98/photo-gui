@@ -87,6 +87,7 @@ export function readFontNames(bytes: Uint8Array): FontNames | undefined {
   const count = readUint16(bytes, nameOffset + 2);
   const stringStorage = nameOffset + readUint16(bytes, nameOffset + 4);
   const out: FontNames = {};
+  let postScriptPriority = -1;
 
   for (let i = 0; i < count; i += 1) {
     const record = nameOffset + 6 + i * 12;
@@ -116,6 +117,17 @@ export function readFontNames(bytes: Uint8Array): FontNames | undefined {
 
     const trimmed = value.replace(/\0/g, '').trim();
     if (trimmed === '') continue;
+    if (key === 'postScriptName') {
+      // SimHei 等字体的本地化 nameID 6 可能是显示名。优先选用合法的 PostScript 标识符。
+      if (!/^[!-~]{1,63}$/.test(trimmed) || /[\[\](){}<>\/%]/.test(trimmed)) continue;
+      const languageId = readUint16(bytes, record + 4);
+      const priority = platformId === 3 ? (languageId === 0x0409 ? 3 : 2) : platformId === 0 ? 1 : 0;
+      if (priority > postScriptPriority) {
+        out.postScriptName = trimmed;
+        postScriptPriority = priority;
+      }
+      continue;
+    }
     // 优先保留 Windows 平台记录；Mac 记录只作为兜底（同一 nameID 可能出现两次）。
     if (out[key] === undefined || platformId === 3) out[key] = trimmed;
   }

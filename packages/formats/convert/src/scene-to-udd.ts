@@ -44,6 +44,8 @@ export interface RasterizeRequest {
   height: number;
   /** Transparent space around the node for effects extending beyond its frame. */
   padding?: number;
+  /** Editable text previews must include the node rotation in the bitmap. */
+  textPreview?: boolean;
 }
 
 export type SceneRasterizer = (
@@ -445,11 +447,31 @@ export async function importSceneToUdd(
       });
       return undefined;
     }
-    const width = Math.max(1, Math.round(frame.width)) + padding * 2;
-    const height = Math.max(1, Math.round(frame.height)) + padding * 2;
+    const w = Math.max(1, Math.round(frame.width));
+    const h = Math.max(1, Math.round(frame.height));
+    if (preview && node.rotation) {
+      // Include the rotated shadow bounds while keeping the original center fixed.
+      const angle = node.rotation * Math.PI / 180;
+      const c = Math.abs(Math.cos(angle));
+      const s = Math.abs(Math.sin(angle));
+      const halfW = w / 2 + padding;
+      const halfH = h / 2 + padding;
+      padding = Math.max(padding, Math.ceil(Math.max(
+        c * halfW + s * halfH - w / 2,
+        s * halfW + c * halfH - h / 2
+      )));
+    }
+    const width = w + padding * 2;
+    const height = h + padding * 2;
     let png: Uint8Array | undefined;
     try {
-      png = await options.rasterize({ node, frame, width, height, ...(padding ? { padding } : {}) });
+      // Avoid rendering oversized rotated bitmaps that the PSD exporter would discard.
+      if (preview && width * height > 16_000_000) throw new Error('Text preview exceeds 16 million pixels');
+      png = await options.rasterize({
+        node, frame, width, height,
+        ...(padding ? { padding } : {}),
+        ...(preview ? { textPreview: true } : {})
+      });
     } catch (error) {
       if (preview) {
         warnings.push({ code: 'CGPKG_TEXT_PREVIEW_FAILED', stage: STAGE, nodeId: node.id,
@@ -640,7 +662,7 @@ export async function importSceneToUdd(
         text: {
           runs,
           ...(preview?.kind === 'image' ? { preview: { assetId: preview.image.assetId, frame: preview.frame,
-            signature: textPreviewSignature(runs, frame) } } : {})
+            signature: textPreviewSignature(runs, frame, node.rotation) } } : {})
         }
       };
     }

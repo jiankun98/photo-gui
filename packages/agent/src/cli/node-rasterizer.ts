@@ -7,8 +7,7 @@
  * 做法：为单个节点构造一个只含该节点的临时 Scene（画布尺寸=节点尺寸，节点落在原点），
  * 经 core 编译器 + 无头 Chromium 渲染，背景透明。只用于转换，不参与确定性导出。
  *
- * 安全说明：Canvas 节点是包内脚本，渲染时**会**在隔离的浏览器页面里执行它——
- * 这与查看器的只读模式不同。调用方（CLI）应对不受信任的文件显式关闭该行为。
+ * Canvas 节点需要执行包内脚本，默认关闭，仅对可信包显式启用。
  */
 
 import fs from 'node:fs/promises';
@@ -71,7 +70,7 @@ export interface NodeRasterizerOptions {
 /**
  * 构造逐节点栅格化函数。
  *
- * `executeCanvasScripts` 为 false 时，Canvas 节点返回 undefined（调用方会记为不支持），
+ * `executeCanvasScripts` 为 false 时，Canvas 节点抛出错误（调用方会记为不支持），
  * 避免在转换不受信任文件时执行其中的代码。
  */
 export function createNodeRasterizer(options: NodeRasterizerOptions): SceneRasterizer {
@@ -80,13 +79,15 @@ export function createNodeRasterizer(options: NodeRasterizerOptions): SceneRaste
 
   return async (request: RasterizeRequest): Promise<Uint8Array | undefined> => {
     const { node, width, height, padding = 0 } = request;
-    if (node.type === 'canvas' && !executeCanvasScripts) return undefined;
+    if (node.type === 'canvas' && !executeCanvasScripts) {
+      throw new Error('Canvas scripts are disabled. For trusted packages, use --rasterize --execute-canvas-scripts');
+    }
 
     // 只含该节点的临时场景：节点落在原点，画布尺寸=节点尺寸。
     const isolated: SceneNode = {
       ...structuredClone(node),
       frame: { x: padding, y: padding, width: width - padding * 2, height: height - padding * 2 },
-      opacity: 1, rotation: 0, blendMode: 'normal', visible: true
+      opacity: 1, rotation: request.textPreview ? node.rotation : 0, blendMode: 'normal', visible: true
     } as SceneNode;
 
     const scene: Scene = {
