@@ -91,7 +91,7 @@ const PSD_BLEND_MODES = new Set([
 export interface PsdExportOptions extends ExportOptions {
   /** Experimental. Reuse validated Txt2 only for unchanged native PSD point text. */
   preserveNativeTextLayout?: boolean;
-  /** Experimental. Compose a new document Txt2 from point text and supplied font files. */
+  /** Compose Txt2 from editable point text and font assets. Defaults on unless preserving native layout. */
   generateTextLayout?: boolean;
 }
 
@@ -1385,8 +1385,9 @@ export async function exportPsd(
     ]);
   }
 
+  const generateTextLayout = options.generateTextLayout ?? !options.preserveNativeTextLayout;
   const ctx: ExportCtx = {
-    textLayers: options.preserveNativeTextLayout || options.generateTextLayout ? new Map() : undefined,
+    textLayers: options.preserveNativeTextLayout || generateTextLayout ? new Map() : undefined,
     document,
     store: options.assets,
     errors,
@@ -1468,7 +1469,7 @@ export async function exportPsd(
   let bytes: Uint8Array | undefined;
   if (ctx.textLayers?.size) {
     try {
-      if (options.generateTextLayout) {
+      if (generateTextLayout) {
         if (options.preserveNativeTextLayout) throw new Error('Select either generation or preservation');
         const { writeGeneratedLayout } = await import('./generate-text-layout.js');
         const generated = await writeGeneratedLayout(psd, psb, document, ctx.store, ctx.textLayers);
@@ -1486,7 +1487,7 @@ export async function exportPsd(
       }
     } catch (error) {
       degraded.push({
-        feature: options.generateTextLayout ? 'text.generated-layout' : 'text.native-layout',
+        feature: generateTextLayout ? 'text.generated-layout' : 'text.native-layout',
         strategy: 'omit',
         message: 'Skipped document Txt2: ' + (error instanceof Error ? error.message : String(error))
       });

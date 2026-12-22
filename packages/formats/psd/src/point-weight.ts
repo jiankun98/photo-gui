@@ -77,9 +77,9 @@ export function pointWeight(tables: Map<string, DataView>, glyphCount: number, r
       !(min > 0 && min <= base && base <= max && min < max && fixed >= min && fixed <= max)) {
     throw new Error('Invalid or out-of-range wght coordinate');
   }
-  if (fixed === base) return { fixed, delta: () => 0 };
+  if (fixed === base) return { fixed, x: 0, delta: () => 0 };
   const normalized = (fixed - base) / (fixed < base ? base - min : max - base);
   const avar = tables.get('avar');
   const x = Math.round((avar ? remap(avar, normalized) : normalized) * 16384) / 16384;
-  return { fixed, delta: horizontalDeltas(tables.get('HVAR'), x, glyphCount) };
+  return { fixed, x, delta: horizontalDeltas(tables.get('HVAR'), x, glyphCount) };
 }

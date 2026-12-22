@@ -17,28 +17,29 @@ console.log(exported.data.bytes, exported.data.degraded);
 
 `detectPsd` 可检测文件。输出文件名以 `.psb` 结尾时生成 PSB。文字可同时携带编辑属性和位图预览。编辑时可能需要安装对应字体。部分蒙版和效果会降级，请查看结果中的 `degraded`。
 
-## 实验功能：从字体生成 Txt2
+## 默认从字体生成 Txt2
 
-新建文档或从 `.cgpkg` 转换时，使用 `generateTextLayout: true`。需要提供字体文件所在的资产存储，无需源 PSD。命令行示例在仓库根目录构建后运行。
+导出含可编辑文字的 PSD 或 PSB 时，会自动尝试生成文档级 Txt2。需要提供字体文件所在的资产存储，无需源 PSD。命令行示例在仓库根目录构建后运行。
 
 ```bash
-pnpm cg convert --input ./design.cgpkg --to psd --rasterize --generate-txt2 --output ./layout-test.psd --report ./layout-test.json
+pnpm cg convert --input ./design.cgpkg --to psd --rasterize --output ./layout-test.psd --report ./layout-test.json
 ```
 
 ```ts
-const result = await exportPsd(document, { assets, generateTextLayout: true });
+const result = await exportPsd(document, { assets });
 if (result.ok && result.data) console.log(result.data.degraded);
 ```
 
-`convertDesign` 和 `exportDesign` 也接受该选项。使用 `--rasterize` 可以为可编辑文字附带预览。`--rasterize-text` 会把文字转为图片，不能与 `--generate-txt2` 合用。
+CLI 保留显式开启开关 `--generate-txt2`，用 `--no-generate-txt2` 关闭。`exportPsd`、`convertDesign`、`exportDesign` 和 MCP 的 `cg_convert` 使用 `generateTextLayout: false` 关闭。关闭后仍导出可编辑文字。使用 `--rasterize` 可以为可编辑文字附带预览。配合 `--rasterize-text` 会把文字转为图片并跳过自动排版，不能同时显式指定 `--generate-txt2`。
 
 - 支持横排点文字、每层单一样式、常用简繁汉字和拉丁字符、显式换行、左中右对齐、旋转及字距。字体须有可识别的 PostScript 名、Unicode cmap 4 或 12 和水平度量表。
 - 写入 Txt2 版本 13，包含引擎信息、字体版本（如有）、逐行字形和位置。关闭自动字偶距和连字。未实现复杂文字塑形、自动折行及通用的 Photoshop 基线算法。字体仍需另行安装，尤其注意子集字体与本机完整版的字形编号可能不同。
-- 可变字体仅支持单一 `wght` 轴。优先使用文字样式的字重，其次为字体资产声明值，均未指定时采用 `fvar` 默认值。不同字重各有独立的字体记录，不再叠加仿粗。非默认字重需要隐式字形索引的 HVAR，支持 avar 1.0 映射。多轴、越界或无法计算字宽时整份回退。行框仍使用默认轮廓估计，未插值字形轮廓。
+- 可变字体仅支持单一 `wght` 轴。优先使用文字样式的字重，其次为字体资产声明值，均未指定时采用 `fvar` 默认值。不同字重各有独立的字体记录，不再叠加仿粗。非默认字重需要隐式字形索引的 HVAR，支持 avar 1.0 映射。多轴、越界或无法计算字宽时整份回退。
+- 对包含汉字的可变 TrueType 字体，使用 `gvar` 计算当前字重下 h、p 的轮廓上下界，按 Noto Sans SC 实测关系估计行框。只支持简单轮廓和完整点集的单轴变化，不支持稀疏点插值或中间区域。ASCII 数字使用 GSUB 的 `latn` 默认语言系统下的 `locl` 单字形替换。此路径未覆盖任意脚本、语言或复杂塑形。其他字体的行框仍可能与 Photoshop 不同。
 - `text.variable-font` 的 `experimental-weight-axis` 记录列出实际写入的字重。TySh 单独无法保存此轴值，若 Photoshop 放弃 Txt2，仍可能显示默认实例。可用 `inspectPsdTextLayout` 查看样式的 `designCoordinates`，其顺序对应字体轴顺序。
-- 缺字、缺字体、混合样式、空行或回读不一致时，导出器放弃整份 Txt2，按原流程导出，并在 `degraded` 中记录 `text.generated-layout`。与 `preserveNativeTextLayout` 同时启用也会回退。没有可编辑文字层时不生成 Txt2。
+- 缺字、缺字体资产、混合样式、空行或回读不一致时，导出器放弃整份 Txt2，按原流程导出，并在 `degraded` 中记录 `text.generated-layout`。没有可编辑文字层时不生成 Txt2。单独指定 `preserveNativeTextLayout: true` 时只尝试保留原生排版。显式将保留和生成都设为 `true` 时按冲突回退。
 
-此功能默认关闭。[Photoshop 2026 实测](../../../后续解决方案评估.md) 中，旧版写入器生成的单层 Arial 触发更新提示，海报的 Noto Sans SC 图层进入编辑后字重变细。版本 13 仅完成离线验证。此前对不完整排版记录的实验曾导致 Photoshop 异常。请保存其他工作，在独立 Photoshop 会话中测试副本，核对警告、文字内容和位置，编辑后另存、关闭再重开。离线自检可运行 `node scripts/verify-psd-generate-txt2.mjs`。
+[Windows Photoshop 2026 实测](../../../后续解决方案评估.md) 中，峰会海报的 35 层和小票海报的 20 层文字首次打开及编辑另存重开均无警告。缺少本机擎天简字体时，峰会海报使用该字体的 3 层仍会报警。验证新字体或新版本时，请在副本上检查图层警告、文字和位置，编辑后另存、关闭再重开。离线自检可运行 `node scripts/verify-psd-generate-txt2.mjs`。
 
 ### 检查导出结果
 

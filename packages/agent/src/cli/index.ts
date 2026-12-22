@@ -415,7 +415,8 @@ export function createProgram(io: CliIo = defaultIo): Command {
     .option('--rasterize', 'rasterize SVG/Canvas/complex-CSS nodes when converting .cgpkg (requires Chromium)')
     .option('--execute-canvas-scripts', 'allow running .cgpkg Canvas node scripts while rasterizing (untrusted files: keep off)')
     .option('--rasterize-text', 'rasterize text layers too, so the file displays correctly without installing fonts (text becomes non-editable)')
-    .option('--generate-txt2', 'experimental PSD point-text layout from font files, for isolated Photoshop testing only')
+    .option('--generate-txt2', 'generate Txt2 for editable PSD text from font files (default)')
+    .option('--no-generate-txt2', 'skip PSD Txt2 generation and keep the original text export path')
     .requiredOption('--to <format>', 'output format: psd | sketch | figma | cgpkg')
     .option('--output <file>', 'output file path (default: sibling with target extension)')
     .option('--report <file>', 'write JSON conversion report to a file')
@@ -485,7 +486,7 @@ export function createProgram(io: CliIo = defaultIo): Command {
           to,
           fileName: inputName,
           outputFileName: path.basename(output),
-          ...(options.generateTxt2 ? { generateTextLayout: true } : {}),
+          generateTextLayout: options.generateTxt2,
           ...(options.page ? { pageId: String(options.page) } : {}),
           ...(options.frame ? { frameId: String(options.frame) } : {}),
           ...(rasterize ? { rasterize } : {}),

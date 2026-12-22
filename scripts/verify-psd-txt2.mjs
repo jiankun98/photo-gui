@@ -58,9 +58,10 @@ async function load(bytes) {
 }
 
 async function write({ document, assets }, enabled = true) {
-  const result = await exportPsd(document, { assets, ...(enabled ? { preserveNativeTextLayout: true } : {}) });
+  const result = await exportPsd(document, { assets, ...(enabled ? { preserveNativeTextLayout: true } : { generateTextLayout: false }) });
   assert.ok(result.ok, JSON.stringify(result.errors));
   const { bytes, degraded } = result.data;
+  assert.ok(!degraded.some(d => d.feature === 'text.generated-layout'));
   return { bytes, psd: readPsd(bytes, metadata), reason: degraded.find(d => d.feature === 'text.native-layout')?.message };
 }
 

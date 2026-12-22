@@ -1,8 +1,17 @@
 // Run after building. No Photoshop, native PSD, template, system fonts or browser required.
 import assert from 'node:assert/strict';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { readPsd } from 'ag-psd';
 import { parseEngineData } from 'ag-psd/dist/engineData.js';
+import { createProgram } from '../packages/agent/dist/cli/index.js';
+import { packPackage } from '../packages/core/dist/package/browser.js';
+import { createScene } from '../packages/core/dist/scene/index.js';
+import { sha256OfBytes } from '../packages/core/dist/schema/index.js';
+import { encodePngRgba } from '../packages/formats/shared/dist/png.js';
 import { importSceneToUdd } from '../packages/formats/convert/dist/scene-to-udd.js';
+import { convertDesign, exportDesign } from '../packages/formats/convert/dist/index.js';
 import { exportPsd, inspectPsdTextLayout } from '../packages/formats/psd/dist/index.js';
 
 function u16(...values) {
@@ -71,12 +80,14 @@ assert.ok(imported.ok, JSON.stringify(imported.errors));
 const { document, assets } = imported.data;
 const read = bytes => readPsd(bytes, { skipLayerImageData: true, skipCompositeImageData: true, skipThumbnail: true });
 async function write(doc, opts = {}) {
-  const result = await exportPsd(doc, { assets, generateTextLayout: true, ...opts });
+  const result = await exportPsd(doc, { assets, ...opts });
   assert.ok(result.ok, JSON.stringify(result.errors));
   return result.data;
 }
 
 const output = await write(document);
+assert.deepEqual(output.bytes, (await write(document, { generateTextLayout: true })).bytes);
+assert.deepEqual(output.bytes, (await exportDesign(document, { assets, to: 'psd' })).data.bytes);
 assert.equal(output.degraded.find(d => d.feature === 'text.generated-layout')?.message, undefined);
 const psd = read(output.bytes);
 const report = inspectPsdTextLayout(psd);
@@ -126,7 +137,7 @@ assert.deepEqual(inspectPsdTextLayout(changed).layers[0].glyphLines, [[6, 4, 4, 
 assert.equal(changed.children[0].text.bounds.left.value, -(3 * advance + 2));
 assert.equal(changed.children[0].text.bounds.right.value, 0);
 assert.notEqual(changed.engineData, psd.engineData);
-const conflict = await write(document, { preserveNativeTextLayout: true });
+const conflict = await write(document, { preserveNativeTextLayout: true, generateTextLayout: true });
 assert.ok(conflict.degraded.some(d => d.feature === 'text.generated-layout'));
 assert.equal(read(conflict.bytes).engineData, undefined);
 
@@ -155,11 +166,11 @@ const avar = u16(1, 0, 0, 1, 4, -16384, -16384, 0, 0, 8192, 4096, 16384, 16384);
 const HVAR = Buffer.concat([u32(65536, 20, 0, 0, 0),
   u16(1), u32(12), u16(1), u32(22), u16(1, 1, 0, 16384, 16384),
   u16(8, 1, 1, 0), u16(0, -16, 0, 0, 80, 0, 0, 0)]);
-async function variable(extra, weights) {
+async function variable(extra, weights, text = 'A A') {
   const contents = structuredClone(input);
   contents.files.set('a.ttf', font('Variable-Thin', 4, extra));
   contents.scene.root.children = weights.map((weight, i) => {
-    const item = layer('var' + i, 'a', 'A A');
+    const item = layer('var' + i, 'a', text);
     if (weight !== undefined) item.style.fontWeight = weight;
     return item;
   });
@@ -197,4 +208,106 @@ for (const [tables, weight] of [
   assert.ok(generated.degraded.some(d => d.feature === 'text.generated-layout'));
   assert.deepEqual(generated.bytes, normal.bytes);
 }
-console.log('Txt2 v13 positions, font versions, variable weights, PSD/PSB and atomic fallback passed');
+
+// Small CJK variable face: space, zero, h, p, 一 map to glyphs 2..6.
+// The Latin default locl lookup replaces zero with glyph 7. The same cmap
+// glyph in a font without GSUB must keep its original ID and advance.
+const cjkCodes = [32, 48, 104, 112, 0x4e00];
+const cmap = Buffer.concat([u16(0, 1, 3, 10), u32(12, 12 << 16, 16 + 12 * cjkCodes.length, 0, cjkCodes.length,
+  ...cjkCodes.flatMap((cp, i) => [cp, cp, i + 2]))]);
+const head = Buffer.concat([Buffer.alloc(18), u16(1000), Buffer.alloc(18), u16(-400), Buffer.alloc(12)]);
+const GSUB = Buffer.concat([
+  u16(1, 0, 10, 30, 44),
+  u16(1), Buffer.from('latn'), u16(8, 4, 0, 0, 65535, 1, 0),
+  u16(1), Buffer.from('locl'), u16(8, 0, 1, 0),
+  u16(1, 4, 1, 0, 1, 8, 2, 8, 1, 7, 2, 1, 3, 3, 0)
+]);
+// Each glyph has two points. Both X coordinates are unchanged, and the Y
+// coordinates are signed words. At 600, +16 and +32 scale to +7 and +14.
+const simple = (low, high) => Buffer.concat([u16(1, 0, low, 0, high, 1, 0), Buffer.from([0x19, 1]), u16(low, high - low)]);
+const glyf = Buffer.concat([simple(0, 750), simple(-200, 500)]);
+const loca = u16(0, 0, 0, 0, 0, 10, 20, 20, 20);
+const tuple = (a, b) => Buffer.concat([u16(0x8001, 8, 5, 0), Buffer.from([0, 0x85, 1, a, b, 0x83])]);
+const gvar = Buffer.concat([u16(1, 0, 1, 1), u32(38), u16(8, 0), u32(40),
+  u16(0, 0, 0, 0, 0, 7, 14, 14, 14, 16384), tuple(0, 16), tuple(32, 0)]);
+const hmtx = u16(500, 0, 250, 0, 300, 0, 450, 0, 600, 0, 0, 0, 0);
+const cjk = { fvar, avar, HVAR, head, cmap, glyf, loca, gvar, hmtx };
+const withDigits = await variable({ ...cjk, GSUB }, [100, 600], '0一');
+const cjkPsd = read(withDigits.generated.bytes);
+assert.ok(cjkPsd.engineData, JSON.stringify(withDigits.generated.degraded));
+const engine = parseEngineData(Buffer.from(cjkPsd.engineData, 'base64'), { totalMemoryLimit: 1e7, log: assert.fail });
+const cjkLine = i => engine[1][1][i][1][2][0][6][0][6][0][6][0][6][0];
+const point = units => Math.round(units * 65536 / 1000) * 20 / 65536;
+for (const [i, bottom, h, p] of [[0, 400, 750, 200], [1, 386, 757, 186]]) {
+  const line = cjkLine(i), glyph = line[6][0][6][0];
+  assert.deepEqual(glyph[21][0], [7, 6, 2]);
+  assert.ok(Math.abs(glyph[21][1][1] - point(600) - 1) < 1e-5);
+  assert.equal(cjkPsd.children[i].text.bounds.bottom.value, point(bottom));
+  for (const [value, expected] of [[line[15], bottom], [line[16], -h], [line[17], p],
+    [glyph[13], bottom], [glyph[25], -h], [glyph[26], p]]) {
+    assert.ok(Math.abs(value - point(expected)) < 1e-5);
+  }
+}
+const withoutDigits = await variable(cjk, [600], '0一');
+assert.deepEqual(inspectPsdTextLayout(read(withoutDigits.generated.bytes)).layers[0].glyphLines, [[3, 6, 2]]);
+// Format 1 uses a signed glyph delta and a flat coverage list. An unrelated
+// feature with the same lookup must not be enabled by accident.
+const deltaSub = Buffer.concat([GSUB.subarray(0, 56), u16(1, 6, 4, 1, 1, 3)]);
+const otherFeature = Buffer.from(deltaSub);
+otherFeature.write('fwid', 32);
+for (const [table, id] of [[deltaSub, 7], [otherFeature, 3]]) {
+  const { generated } = await variable({ ...cjk, GSUB: table }, [600], '0一');
+  assert.deepEqual(inspectPsdTextLayout(read(generated.bytes)).layers[0].glyphLines, [[id, 6, 2]]);
+}
+const sparse = Buffer.from(gvar);
+sparse[48] = 1;
+const overrun = Buffer.from(gvar);
+overrun[49] = 0x86;
+for (const invalid of [{ GSUB: GSUB.subarray(0, -4) }, { gvar: gvar.subarray(0, -2) },
+  { glyf: glyf.subarray(0, -1) }, { gvar: sparse }, { gvar: overrun }]) {
+  const { generated, normal } = await variable({ ...cjk, ...invalid }, [100, 600], '0一');
+  assert.ok(generated.degraded.some(d => d.feature === 'text.generated-layout'));
+  assert.deepEqual(generated.bytes, normal.bytes);
+}
+// Exercise actual argument parsing and option forwarding. Use a fresh command
+// for each invocation so an explicit switch cannot leak into the next case.
+const scene = createScene({ canvas: { width: 160, height: 120 } });
+const data = input.files.get('a.ttf');
+const path = 'assets/fonts/a.ttf';
+scene.assets.fonts = [{ id: 'a', family: 'TestFour', path, mime: 'font/ttf', weight: 400,
+  source: 'internal', style: 'normal', license: 'test', sha256: sha256OfBytes(data) }];
+scene.root.children = [layer('title', 'a', 'A中')];
+const pkg = packPackage({ scene, assets: new Map([[path, data]]), sources: new Map(), compiledHtml: '',
+  preview: encodePngRgba(160, 120, new Uint8Array(160 * 120 * 4)), renderReport: {},
+  versions: { renderer: '1', compiler: '1' } }).bytes;
+const dir = await mkdtemp(join(tmpdir(), 'cg-txt2-'));
+const previousExitCode = process.exitCode;
+try {
+  const source = join(dir, 'input.cgpkg');
+  await writeFile(source, pkg);
+  async function cli(name, to, ...flags) {
+    let response;
+    const output = join(dir, name + '.' + to);
+    const program = createProgram({ stdout: json => { response = JSON.parse(json); }, stderr: () => {} });
+    await program.parseAsync(['convert', '--input', source, '--to', to, '--output', output, ...flags], { from: 'user' });
+    if (!response.ok) return response;
+    return { ...response, file: await readFile(output) };
+  }
+  const auto = await cli('auto', 'psd');
+  assert.ok(auto.ok, JSON.stringify(auto.error));
+  assert.equal(inspectPsdTextLayout(read(auto.file)).version, 13);
+  assert.deepEqual((await cli('on', 'psd', '--generate-txt2')).file, auto.file);
+  const off = await cli('off', 'psd', '--no-generate-txt2');
+  assert.equal(read(off.file).engineData, undefined);
+  assert.equal(read(off.file).children[0].text.text, 'A中');
+  assert.ok(!off.degraded.some(d => d.feature === 'text.generated-layout'));
+  assert.deepEqual(off.file, Buffer.from((await convertDesign(pkg, { to: 'psd', generateTextLayout: false })).data.bytes));
+  assert.ok((await cli('other', 'figma')).ok);
+  assert.ok((await cli('raster', 'psd', '--rasterize-text')).ok);
+  assert.equal((await cli('conflict', 'psd', '--generate-txt2', '--rasterize-text')).error.code, 'PSD_TXT2_CONFLICT');
+  assert.equal((await cli('invalid', 'figma', '--generate-txt2')).error.code, 'PSD_TXT2_CONFLICT');
+} finally {
+  process.exitCode = previousExitCode;
+  await rm(dir, { recursive: true, force: true });
+}
+console.log('Txt2 v13, gvar metrics, locl digits, PSD/PSB, CLI defaults, opt-out and atomic fallback passed');

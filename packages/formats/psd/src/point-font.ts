@@ -1,7 +1,9 @@
 import { readFontMetrics, readFontNames } from '@canvas-gui/formats-shared';
 import { pointWeight } from './point-weight.js';
+import { outlineY } from './point-outline.js';
+import { localizedDigit } from './point-digits.js';
 
-// Limited to one Unicode scalar per glyph. No GSUB/GPOS or fallback across faces.
+// Limited to one Unicode scalar per glyph. No general shaping or font fallback.
 // Reject missing glyphs rather than writing .notdef.
 function unicodeMap(cmap: DataView) {
   const count = cmap.getUint16(2);
@@ -96,36 +98,48 @@ export function readPointFont(bytes: Uint8Array) {
   const typoTop = os && os.byteLength >= 72 ? em(os.getInt16(68)) : 0;
   const typoBottom = os && os.byteLength >= 72 ? -em(os.getInt16(70)) : 0;
   const extent = head.byteLength >= 40 ? -em(head.getInt16(38)) : 0;
-  // In the 2026 CJK samples the inner line metrics match the default h/p
-  // outline extents. These are estimates; no gvar outline interpolation.
-  function outline(cp: number, field: number) {
+  function outline(cp: number) {
     const loca = tables.get('loca'), glyf = tables.get('glyf');
     const id = lookup(cp);
-    if (!id || id >= glyphCount || !loca || !glyf || head.byteLength < 52) return 0;
+    if (!id || id >= glyphCount || !loca || !glyf || head.byteLength < 52) return;
     const offset = (i: number) => head.getInt16(50) ? loca.getUint32(4 * i) : 2 * loca.getUint16(2 * i);
-    const start = offset(id);
-    if (offset(id + 1) < start + 10) return 0;
-    return em(glyf.getInt16(start + field));
+    const start = offset(id), end = offset(id + 1);
+    if (end > glyf.byteLength || end < start) throw new Error('Invalid glyph offsets');
+    if (end < start + 10) return;
+    return { id, data: new DataView(glyf.buffer, glyf.byteOffset + start, end - start) };
   }
-  const innerAscent = (cjk && outline(104, 8)) || typoTop || metrics.ascent;
-  const innerDescent = (cjk && -outline(112, 4)) || typoBottom || metrics.descent;
+  const h = cjk ? outline(104) : undefined, p = cjk ? outline(112) : undefined;
+  const gvar = tables.get('gvar'), gsub = tables.get('GSUB');
+  const digits = new Map<number, number>();
   // Measured baseline-to-top ratio for the Arial 7.07 control, not a
   // general Latin ascender rule. Other Latin fonts keep their hhea ascent.
   const arial = name === 'ArialMT' && names.version === 'Version 7.07' && units === 2048;
   const ascent = arial ? 1757.5 / units : (cjk && typoTop) || metrics.ascent;
-  const descent = extent > 0 ? extent : metrics.descent;
-  if (!(ascent > 0 && innerAscent > 0 && innerDescent >= 0)) throw new Error('Invalid line metrics');
-  function instance(requested?: number) {
+  const instance = (requested?: number) => {
     const weight = pointWeight(tables, glyphCount, requested);
+    // Photoshop 2026 uses the instance's h/p extrema for the inner line box.
+    // In the CJK variable samples the outer bottom shifts with the p descender.
+    const x = weight?.x;
+    const top = h && (x && gvar ? outlineY(h.data, gvar, glyphCount, h.id, x).max : h.data.getInt16(8));
+    const bottom = p && (x && gvar ? outlineY(p.data, gvar, glyphCount, p.id, x).min : p.data.getInt16(4));
+    const innerAscent = top ? em(top) : typoTop || metrics.ascent;
+    const innerDescent = bottom ? em(-bottom) : typoBottom || metrics.descent;
+    const shift = p && bottom !== undefined ? p.data.getInt16(4) - bottom : 0;
+    const descent = extent > 0 ? em(-head.getInt16(38) + shift) : metrics.descent;
+    if (!(ascent > 0 && descent >= 0 && innerAscent > 0 && innerDescent >= 0)) throw new Error('Invalid line metrics');
     function glyph(cp: number) {
-      const id = lookup(cp);
+      let id = lookup(cp);
+      if (id && id < glyphCount && cjk && weight && gsub && cp >= 48 && cp <= 57) {
+        if (!digits.has(cp)) digits.set(cp, localizedDigit(gsub, id));
+        id = digits.get(cp)!;
+      }
       if (!id || id >= glyphCount) throw new Error(name + ' lacks U+' + cp.toString(16).toUpperCase());
       const width = widths.getUint16(4 * Math.min(id, advances - 1)) + (weight?.delta(id) ?? 0);
       if (width < 0 || width > 65535) throw new Error('Invalid glyph advance');
-      return { id, advance: em(width) };
+      return { id, advance: em(Math.round(width)) };
     }
     return { glyph, weight: weight?.fixed, ascent, descent, innerAscent, innerDescent };
-  }
+  };
   return { name, version: names.version, instance, script: cjk ? 3 : 0,
     type: tables.has('CFF ') || tables.has('CFF2') ? (cjk ? 2 : 0) : 1 };
 }

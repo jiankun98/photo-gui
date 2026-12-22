@@ -68,13 +68,14 @@ export interface ImportDesignResult extends ImportResult {
 }
 
 export interface ExportDesignOptions extends ExportOptions {
+  /** Set false to skip automatic PSD point-text composition. */
   generateTextLayout?: boolean;
   to: DesignFormat;
   renderPreview?: PackagePreviewRenderer;
 }
 
 export interface ConvertOptions {
-  /** Experimental PSD point-text composition from font assets. */
+  /** Set false to skip automatic PSD point-text composition. */
   generateTextLayout?: boolean;
   from?: DesignFormat;
   to: DesignFormat;
@@ -294,7 +295,7 @@ export async function convertDesign(bytes: Uint8Array, options: ConvertOptions):
     to: options.to,
     fileName: outputFileName,
     assets: data.assets,
-    ...(options.to === 'psd' && options.generateTextLayout ? { generateTextLayout: true } : {}),
+    ...(options.to === 'psd' ? { generateTextLayout: options.rasterizeText ? false : options.generateTextLayout } : {}),
     ...(compositePng ? { compositePng } : {}),
     ...(options.renderPreview ? { renderPreview: options.renderPreview } : {}),
     ...(options.pageId ? { pageId: options.pageId } : {}),

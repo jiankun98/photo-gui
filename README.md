@@ -54,9 +54,9 @@ Canvas 节点需要执行包内脚本，默认跳过并记录在 `unsupported`�
 pnpm cg convert --input ./poster.cgpkg --to psd --output ./poster.psd --rasterize --execute-canvas-scripts --report ./report.json
 ```
 
-若 Photoshop 提示“字体在系统上，但需要更新版面”，请在副本上执行“文字 → 更新所有文字图层”，检查排版后另存。Windows 用户也可试用 [Photoshop 后处理脚本](后续解决方案评估.md)，原有导出命令不依赖 Photoshop。
+PSD/PSB 导出默认从字体资产为可编辑文字生成 Txt2 版本 13，可省略 `--generate-txt2`。要使用原来的导出方式，加 `--no-generate-txt2`。在 SDK 的 `convertDesign`、`exportDesign`、`exportPsd` 或 MCP 的 `cg_convert` 中，传入 `generateTextLayout: false` 即可关闭。关闭后文字仍可编辑。
 
-如果要测试从包内字体直接生成 PSD 文字排版，可为上面的命令增加 `--generate-txt2`，并使用新的输出路径。该选项默认关闭。当前实验版写入 Txt2 版本 13，支持部分单字重轴可变字体。版本 7 曾在 Photoshop 2026 出现更新提示和编辑后字重变化，版本 13 仍待实机验收。请先保存其他工作，在独立会话中测试。详见 [PSD 包的支持范围和回退说明](packages/formats/psd/README.md) 及 [实机结果与后续计划](后续解决方案评估.md)。
+包内缺少所需字体、文字样式不支持或排版校验失败时，整份文件自动回退到原来的文字导出方式。查看报告中 `degraded` 的 `text.generated-layout` 可了解原因。打开 PSD 的电脑仍需安装匹配字体。若 Photoshop 提示需要更新版面，可在副本上执行“文字 → 更新所有文字图层”，检查排版后另存。详见 [PSD 包的支持范围和回退说明](packages/formats/psd/README.md) 及 [Photoshop 实测与后处理脚本](后续解决方案评估.md)。
 
 ## 浏览器工作台
 

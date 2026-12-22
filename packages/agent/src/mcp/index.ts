@@ -775,18 +775,20 @@ export function createMcpServer(): McpServer {
         output: z.string(),
         to: z.enum(['psd', 'sketch', 'figma']),
         from: z.enum(['psd', 'sketch', 'figma']).optional(),
+        generateTextLayout: z.boolean().optional().describe('Generate PSD Txt2 for editable text (default true)'),
         report: z.string().optional(),
         pageId: z.string().optional(),
         frameId: z.string().optional()
       }
     },
-    async ({ input, output, to, from, report, pageId, frameId }) => {
+    async ({ input, output, to, from, report, pageId, frameId, generateTextLayout }) => {
       try {
         const inputPath = path.resolve(input);
         const outputPath = path.resolve(output);
         const bytes = new Uint8Array(await fs.readFile(inputPath));
         const result = await convertDesign(bytes, {
           to,
+          generateTextLayout,
           ...(from ? { from } : {}),
           fileName: path.basename(inputPath),
           outputFileName: path.basename(outputPath),
