@@ -52,6 +52,7 @@ import {
   type ImportOptions,
   type ImportResult
 } from '@canvas-gui/formats-shared';
+import { setPsdNativeOrigin } from './native-origin.js';
 
 export const PSD_IMPORTER_ID = '@canvas-gui/formats-psd';
 export const PSD_IMPORTER_VERSION = '0.1.0';
@@ -975,6 +976,21 @@ export async function importPsd(
       'Native PSD writing is not implemented in M1 (planned for M3).'
     ]
   };
+
+  setPsdNativeOrigin(doc, {
+    version: 1,
+    sourceSha256: originalSha,
+    byteLength: input.byteLength,
+    psb: header.version === 2,
+    header: {
+      version: header.version,
+      channels: header.channels,
+      width: header.width,
+      height: header.height,
+      bitsPerChannel: header.bitsPerChannel,
+      colorMode: header.colorMode
+    }
+  });
 
   const validation = validateUddDocument(doc);
   if (!validation.ok) {

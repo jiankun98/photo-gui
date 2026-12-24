@@ -1,4 +1,4 @@
-import { readPsd, writePsdUint8Array, type Layer, type LayerTextData, type Psd } from 'ag-psd';
+import { readPsd, writePsdUint8Array, type Layer, type LayerTextData, type ParagraphStyle, type Psd } from 'ag-psd';
 import { parseEngineData } from 'ag-psd/dist/engineData.js';
 import { sha256OfBytes } from '@canvas-gui/core/schema';
 import { textPreviewSignature, type AssetStore, type UddDocument, type UddTextNode } from '@canvas-gui/document';
@@ -201,6 +201,51 @@ export function inspectPsdTextLayout(psd: Psd) {
   return { version, fonts, layers: records };
 }
 
+// ag-psd writes the complete paragraph defaults into TySh, while Photoshop files may
+// omit fields whose values equal the same defaults. Treat omitted defaults as equal.
+const defaultParagraphStyle: ParagraphStyle = {
+  justification: 'left',
+  firstLineIndent: 0,
+  startIndent: 0,
+  endIndent: 0,
+  spaceBefore: 0,
+  spaceAfter: 0,
+  autoHyphenate: true,
+  hyphenatedWordSize: 6,
+  preHyphen: 2,
+  postHyphen: 2,
+  consecutiveHyphens: 8,
+  zone: 36,
+  wordSpacing: [0.8, 1, 1.33],
+  letterSpacing: [0, 0, 0],
+  glyphSpacing: [1, 1, 1],
+  autoLeading: 1.2,
+  leadingType: 0,
+  hanging: false,
+  burasagari: false,
+  kinsokuOrder: 0,
+  everyLineComposer: false
+};
+
+function fillParagraphStyle(style: ParagraphStyle | undefined): ParagraphStyle | undefined {
+  return style === undefined ? undefined : { ...defaultParagraphStyle, ...style };
+}
+
+function normalizeTextForCompare(text: LayerTextData): LayerTextData {
+  return {
+    ...text,
+    ...(text.paragraphStyle !== undefined ? { paragraphStyle: fillParagraphStyle(text.paragraphStyle) } : {}),
+    ...(Array.isArray(text.paragraphStyleRuns)
+      ? {
+          paragraphStyleRuns: text.paragraphStyleRuns.map((run) => ({
+            ...run,
+            style: fillParagraphStyle(run.style) ?? {}
+          }))
+        }
+      : {})
+  };
+}
+
 function readLayoutDocument(bytes: Uint8Array, includePixels = false) {
   if (includePixels) ensureReaderHooks();
   return readPsd(bytes, {
@@ -274,9 +319,11 @@ export async function writeWithNativeLayout(
   for (const [ref, layer] of expected) {
     const result = actual.get(ref);
     check(result && result.id === layer.id && result.text && layer.text, 'TySh layer mismatch at ' + ref);
-    if (JSON.stringify(result.text) !== JSON.stringify(layer.text)) {
-      const keys = new Set([...Object.keys(layer.text), ...Object.keys(result.text)] as (keyof LayerTextData)[]);
-      const fields = [...keys].filter(k => JSON.stringify(layer.text![k]) !== JSON.stringify(result.text![k]));
+    const expectedText = normalizeTextForCompare(layer.text);
+    const actualText = normalizeTextForCompare(result.text);
+    if (JSON.stringify(actualText) !== JSON.stringify(expectedText)) {
+      const keys = new Set([...Object.keys(expectedText), ...Object.keys(actualText)] as (keyof LayerTextData)[]);
+      const fields = [...keys].filter(k => JSON.stringify(expectedText[k]) !== JSON.stringify(actualText[k]));
       throw new Error('TySh round-trip failed at ' + ref + ' (' + (fields.join(', ') || 'field order') + ')');
     }
   }

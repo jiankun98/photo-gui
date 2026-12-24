@@ -17,6 +17,15 @@ console.log(exported.data.bytes, exported.data.degraded);
 
 `detectPsd` 可检测文件。输出文件名以 `.psb` 结尾时生成 PSB。文字可同时携带编辑属性和位图预览。编辑时可能需要安装对应字体。部分蒙版和效果会降级，请查看结果中的 `degraded`。
 
+## 未修改文件原样返回
+
+导入的 PSD/PSB 在文档内容未修改、导出为同类型扩展名时，默认直接返回原始字节，不经过 UDD 重建。因此蒙版、剪贴、调整层、智能对象、图像资源、合成图和原始位深/色彩模式等全部原样保留。
+
+- 需要传入导入时返回的 `assets`，其中要能读到原始 blob；结果包含 `preservedOriginal: true`，CLI 和 MCP 转换报告也会写入该字段。
+- 改动任意会影响导出的 UDD 内容、修改 PSD/PSB 扩展名、传入页/画板筛选或 `compositePng` 时，会自动回到重建路径并照常报告降级。来自 PSD 的重建在未显式指定文字排版选项时，会优先尝试保留未修改文字层的原生 `Txt2`，失败后才回退旧导出流程。
+- 显式传入 `generateTextLayout` 或 `preserveNativeTextLayout` 时仍走原有文字排版流程。要强制重建未修改文件，传 `preserveOriginal: false`。
+- 导入时保存的内容指纹会随 UDD 一起持久化，JSON 序列化后仍可识别未修改文件。升级前导入的旧文档没有指纹，仍按原方式重建。
+
 ## 默认从字体生成 Txt2
 
 导出含可编辑文字的 PSD 或 PSB 时，会自动尝试生成文档级 Txt2。需要提供字体文件所在的资产存储，无需源 PSD。命令行示例在仓库根目录构建后运行。
@@ -53,8 +62,8 @@ node scripts/verify-psd-txt2.mjs --inspect ./layout-test.psd
 
 ## 实验功能：保留原始 PSD 的文字排版
 
-如果源 PSD 已经有 Photoshop 写入的文档级排版数据（`Txt2`），且文字未修改，可在上面的 `exportPsd` 选项中加入 `preserveNativeTextLayout: true`。请传入导入时返回的 `assets`，导出器会重新读取源文件和图层像素，额外占用内存。默认关闭。
+如果源 PSD 已经有 Photoshop 写入的文档级排版数据（`Txt2`），且文字未修改，重建导出时会优先复用原始排版。导入过的 PSD 文档在默认重建（未显式传入文字排版选项）时自动尝试该路径；直接调用 `exportPsd` 时也可显式传入 `preserveNativeTextLayout: true`。请传入导入时返回的 `assets`，导出器会重新读取源文件和图层像素，额外占用内存。
 
-目前只尝试保留 8 位 RGB 文档中的横排、单字体点文字。支持重排图层，但要保留原始图层来源、预览和画布。任一文字层不符合条件、缺少原文件或写入后回读不一致时，整份文件按默认方式导出，原因见 `degraded` 中的 `text.native-layout`。此选项无法为新建文档或改写过的文字生成新排版。交付前请在 Photoshop 中检查字体、编辑和另存重开。
+目前只尝试保留 8 位 RGB 文档中的横排、单字体点文字。支持重排图层，但要保留原始图层来源、预览和画布。任一文字层不符合条件、缺少原文件或写入后回读不一致时，整份文件按默认方式导出，原因见 `degraded` 中的 `text.native-layout`。省略的段落属性按 ag-psd 的默认值等价比较，不再因 `paragraphStyle` 默认值差异回退。此选项无法为新建文档或改写过的文字生成新排版。交付前请在 Photoshop 中检查字体、编辑和另存重开。
 
 诊断时可把 `ag-psd` 的 `readPsd` 结果传给 `inspectPsdTextLayout`，查看字体表、图层索引、变换、样式区间和逐行字形编号。缺少 `Txt2`、版本不支持或校验失败时会抛出错误。也可在仓库根目录构建后运行 `node scripts/verify-psd-txt2.mjs --inspect sample.psd`。报告包含文字原文。

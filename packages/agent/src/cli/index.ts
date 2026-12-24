@@ -508,6 +508,7 @@ export function createProgram(io: CliIo = defaultIo): Command {
           output,
           bytes: data.bytes.byteLength,
           sha256: sha256OfBytes(data.bytes),
+          ...(data.preservedOriginal ? { preservedOriginal: true } : {}),
           warnings: data.warnings,
           unsupported: data.unsupported,
           degraded: data.degraded

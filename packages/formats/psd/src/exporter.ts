@@ -21,6 +21,7 @@ import {
 import {
   failResult,
   okResult,
+  sha256OfBytes,
   type CgErrorShape,
   type Result
 } from '@canvas-gui/core/schema';
@@ -51,6 +52,7 @@ import {
   type ExportResult
 } from '@canvas-gui/formats-shared';
 import { writeWithNativeLayout } from './text-layout.js';
+import { psdDocumentDigest, readPsdNativeOrigin } from './native-origin.js';
 
 export const PSD_EXPORTER_ID = '@canvas-gui/formats-psd';
 export const PSD_EXPORTER_VERSION = '0.1.0';
@@ -93,6 +95,11 @@ export interface PsdExportOptions extends ExportOptions {
   preserveNativeTextLayout?: boolean;
   /** Compose Txt2 from editable point text and font assets. Defaults on unless preserving native layout. */
   generateTextLayout?: boolean;
+  /**
+   * Return the original PSD/PSB bytes when the imported document is unchanged.
+   * Defaults on. Set false to force a rebuilt export.
+   */
+  preserveOriginal?: boolean;
 }
 
 interface ExportCtx {
@@ -1312,12 +1319,73 @@ async function convertNode(
   return undefined;
 }
 
+/**
+ * Byte-identical passthrough for unchanged imported PSD/PSB files.
+ * Explicit text-layout options keep the existing rebuild workflows intact.
+ */
+async function tryPreserveOriginal(
+  document: UddDocument,
+  options: PsdExportOptions,
+  psb: boolean
+): Promise<Uint8Array | undefined> {
+  if (options.preserveOriginal === false) return undefined;
+  if (
+    options.generateTextLayout !== undefined ||
+    options.preserveNativeTextLayout !== undefined ||
+    options.pageId ||
+    options.frameId ||
+    options.compositePng
+  ) {
+    return undefined;
+  }
+  const origin = readPsdNativeOrigin(document);
+  if (!origin) return undefined;
+  if (
+    document.source.format !== 'psd' ||
+    document.source.sha256 !== origin.sourceSha256 ||
+    document.source.byteLength !== origin.byteLength ||
+    origin.psb !== psb
+  ) {
+    return undefined;
+  }
+  if (psdDocumentDigest(document) !== origin.documentDigest) return undefined;
+  const stored = await options.assets?.get(document.source.originalRef);
+  if (
+    !stored ||
+    stored.bytes.byteLength !== origin.byteLength ||
+    sha256OfBytes(stored.bytes) !== origin.sourceSha256
+  ) {
+    return undefined;
+  }
+  const bytes = stored.bytes;
+  if (bytes[0] !== 0x38 || bytes[1] !== 0x42 || bytes[2] !== 0x50 || bytes[3] !== 0x53) return undefined;
+  const version = (bytes[4]! << 8) | bytes[5]!;
+  if ((version === 2) !== origin.psb) return undefined;
+  return bytes.slice();
+}
+
 export async function exportPsd(
   document: UddDocument,
   options: PsdExportOptions = {}
 ): Promise<Result<ExportResult>> {
   const validation = validateUddDocument(document);
   if (!validation.ok) return failResult<ExportResult>(validation.errors, validation.warnings);
+  const fileName = options.fileName ?? 'design.psd';
+  const psb = fileName.toLowerCase().endsWith('.psb');
+  const preserved = await tryPreserveOriginal(document, options, psb);
+  if (preserved) {
+    return okResult<ExportResult>(
+      {
+        bytes: preserved,
+        fileName,
+        mime: MIME,
+        warnings: [...validation.warnings],
+        degraded: [],
+        preservedOriginal: true
+      },
+      validation.warnings
+    );
+  }
   const errors: CgErrorShape[] = [];
   const warnings: Diagnostic[] = [...validation.warnings];
   const degraded: UddDegradationRecord[] = [];
@@ -1385,9 +1453,19 @@ export async function exportPsd(
     ]);
   }
 
-  const generateTextLayout = options.generateTextLayout ?? !options.preserveNativeTextLayout;
+  // Imported PSD/PSB documents default to preserving their native Txt2 on rebuild,
+  // unless the caller explicitly selects generation or legacy export. This keeps
+  // unchanged text layers lossless even when other parts of the document changed.
+  const preferNativeByDefault =
+    options.preserveNativeTextLayout === undefined &&
+    options.generateTextLayout === undefined &&
+    document.source.format === 'psd' &&
+    Boolean(document.source.originalRef);
+  const generateTextLayout =
+    options.generateTextLayout ?? !(options.preserveNativeTextLayout || preferNativeByDefault);
+  const useNativeLayout = !generateTextLayout && (options.preserveNativeTextLayout === true || preferNativeByDefault);
   const ctx: ExportCtx = {
-    textLayers: options.preserveNativeTextLayout || generateTextLayout ? new Map() : undefined,
+    textLayers: generateTextLayout || useNativeLayout ? new Map() : undefined,
     document,
     store: options.assets,
     errors,
@@ -1447,8 +1525,6 @@ export async function exportPsd(
   }
   if (errors.length > 0) return failResult<ExportResult>(errors, warnings);
 
-  const fileName = options.fileName ?? 'design.psd';
-  const psb = fileName.toLowerCase().endsWith('.psb');
   const psd: Psd = {
     width,
     height,
@@ -1482,6 +1558,7 @@ export async function exportPsd(
           });
         }
       } else {
+        if (!useNativeLayout) throw new Error('Document Txt2 was disabled');
         if (originX || originY) throw new Error('Canvas origin changed');
         bytes = await writeWithNativeLayout(psd, psb, document, ctx.store, ctx.textLayers);
       }

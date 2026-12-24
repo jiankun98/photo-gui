@@ -58,6 +58,8 @@ PSD/PSB 导出默认从字体资产为可编辑文字生成 Txt2 版本 13，可
 
 包内缺少所需字体、文字样式不支持或排版校验失败时，整份文件自动回退到原来的文字导出方式。查看报告中 `degraded` 的 `text.generated-layout` 可了解原因。打开 PSD 的电脑仍需安装匹配字体。若 Photoshop 提示需要更新版面，可在副本上执行“文字 → 更新所有文字图层”，检查排版后另存。详见 [PSD 包的支持范围和回退说明](packages/formats/psd/README.md) 及 [Photoshop 实测与后处理脚本](后续解决方案评估.md)。
 
+导入的 PSD/PSB 若内容未修改并导出为同类型文件，默认直接返回原始字节，报告中带 `preservedOriginal: true`，蒙版、剪贴、效果、调整层、图像资源和原始位深/色彩模式均保持不变。显式文字排版选项、页/画板筛选、`compositePng` 或 `preserveOriginal: false` 会触发重建。
+
 ## 浏览器工作台
 
 ```bash

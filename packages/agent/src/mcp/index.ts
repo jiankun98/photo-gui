@@ -808,6 +808,7 @@ export function createMcpServer(): McpServer {
           output: outputPath,
           bytes: result.data.bytes.byteLength,
           sha256: sha256OfBytes(result.data.bytes),
+          ...(result.data.preservedOriginal ? { preservedOriginal: true } : {}),
           warnings: result.data.warnings,
           unsupported: result.data.unsupported,
           degraded: result.data.degraded

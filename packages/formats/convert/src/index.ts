@@ -70,6 +70,8 @@ export interface ImportDesignResult extends ImportResult {
 export interface ExportDesignOptions extends ExportOptions {
   /** Set false to skip automatic PSD point-text composition. */
   generateTextLayout?: boolean;
+  /** PSD/PSB only: return unchanged original bytes (default true); false forces a rebuild. */
+  preserveOriginal?: boolean;
   to: DesignFormat;
   renderPreview?: PackagePreviewRenderer;
 }
@@ -77,6 +79,8 @@ export interface ExportDesignOptions extends ExportOptions {
 export interface ConvertOptions {
   /** Set false to skip automatic PSD point-text composition. */
   generateTextLayout?: boolean;
+  /** PSD/PSB only: return unchanged original bytes (default true); false forces a rebuild. */
+  preserveOriginal?: boolean;
   from?: DesignFormat;
   to: DesignFormat;
   fileName?: string;
@@ -104,6 +108,8 @@ export interface ConvertResult {
   warnings: Diagnostic[];
   unsupported: UddUnsupportedFeature[];
   degraded: UddDegradationRecord[];
+  /** True when the output bytes are the untouched source file. */
+  preservedOriginal?: boolean;
 }
 
 function defaultExtension(format: DesignFormat): string {
@@ -296,6 +302,7 @@ export async function convertDesign(bytes: Uint8Array, options: ConvertOptions):
     fileName: outputFileName,
     assets: data.assets,
     ...(options.to === 'psd' ? { generateTextLayout: options.rasterizeText ? false : options.generateTextLayout } : {}),
+    ...(options.to === 'psd' && options.preserveOriginal !== undefined ? { preserveOriginal: options.preserveOriginal } : {}),
     ...(compositePng ? { compositePng } : {}),
     ...(options.renderPreview ? { renderPreview: options.renderPreview } : {}),
     ...(options.pageId ? { pageId: options.pageId } : {}),
@@ -337,7 +344,8 @@ export async function convertDesign(bytes: Uint8Array, options: ConvertOptions):
       original: data.original,
       warnings,
       unsupported: data.unsupported,
-      degraded
+      degraded,
+      ...(output.preservedOriginal ? { preservedOriginal: true } : {})
     },
     warnings
   );

@@ -88,6 +88,8 @@ export interface ExportResult {
   mime: string;
   warnings: Diagnostic[];
   degraded: UddDegradationRecord[];
+  /** True when the exporter returned the original source bytes without rebuilding. */
+  preservedOriginal?: boolean;
 }
 
 export interface FormatImporter {

@@ -7,6 +7,16 @@ import { exportPsd, importPsd, inspectPsdTextLayout } from '../packages/formats/
 
 const metadata = { skipLayerImageData: true, skipCompositeImageData: true, skipThumbnail: true, skipLinkedFilesData: true };
 const encode = raw => Buffer.from(serializeEngineData(raw, true)).toString('base64');
+// ag-psd writes explicit paragraph defaults; Photoshop files may omit them.
+const paragraphDefaults = {
+  justification: 'left', firstLineIndent: 0, startIndent: 0, endIndent: 0, spaceBefore: 0, spaceAfter: 0,
+  autoHyphenate: true, hyphenatedWordSize: 6, preHyphen: 2, postHyphen: 2, consecutiveHyphens: 8, zone: 36,
+  wordSpacing: [0.8, 1, 1.33], letterSpacing: [0, 0, 0], glyphSpacing: [1, 1, 1], autoLeading: 1.2,
+  leadingType: 0, hanging: false, burasagari: false, kinsokuOrder: 0, everyLineComposer: false
+};
+const normalizedText = text => text.paragraphStyle
+  ? { ...text, paragraphStyle: { ...paragraphDefaults, ...text.paragraphStyle } }
+  : text;
 
 // In-memory parser fixtures only. No glyph shaping or Photoshop compatibility implied.
 function fixture() {
@@ -69,7 +79,7 @@ function pixels(bytes) {
   const psd = readPsd(bytes, { ...metadata, skipLayerImageData: false, useImageData: true });
   const layers = new Map();
   function collect(layer) {
-    if (layer.text) layers.set(layer.id, { text: layer.text, image: layer.imageData, x: layer.left, y: layer.top });
+    if (layer.text) layers.set(layer.id, { text: normalizedText(layer.text), image: layer.imageData, x: layer.left, y: layer.top });
     layer.children?.forEach(collect);
   }
   collect(psd);
@@ -141,6 +151,10 @@ async function regression() {
   assert.equal(copy.psd.engineData, original.engineData);
   assert.deepEqual(inspectPsdTextLayout(copy.psd).layers.map(l => l.index), [1, 0, 2]);
   assert.deepEqual(pixels(copy.bytes), pixels(source));
+  const automatic = await exportPsd(data.document, { assets: data.assets });
+  assert.ok(automatic.ok, JSON.stringify(automatic.errors));
+  assert.equal(automatic.data.preservedOriginal, undefined);
+  assert.equal(readPsd(automatic.data.bytes, metadata).engineData, original.engineData);
   for (const edit of [
     node => node.text.runs[0].text += '!',
     node => node.text.runs[0].style.fontFamily = 'Different',
