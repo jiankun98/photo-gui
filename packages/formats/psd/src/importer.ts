@@ -41,6 +41,7 @@ import {
   type UddPage,
   type UddStroke,
   type UddTextRun,
+  type UddTextStroke,
   type UddTextStyle,
   type UddUnsupportedFeature,
   type UddVectorPath
@@ -357,6 +358,153 @@ function parseVectorStroke(layer: Layer): UddStroke | undefined {
   };
 }
 
+function interpolateGradientStops(
+  colorStops: { location: number; color: string }[],
+  opacityStops: { location: number; opacity: number }[]
+): Extract<UddFill, { type: 'gradient' }>['stops'] {
+  const positions = [...new Set([...colorStops.map((stop) => stop.location), ...opacityStops.map((stop) => stop.location)])]
+    .sort((a, b) => a - b);
+  return positions.map((position) => {
+    const rightIndex = colorStops.findIndex((stop) => stop.location >= position);
+    const right = colorStops[rightIndex < 0 ? colorStops.length - 1 : rightIndex]!;
+    const left = colorStops[Math.max(0, rightIndex - 1)] ?? right;
+    const a = parseColor(left.color);
+    const b = parseColor(right.color);
+    const t = right.location === left.location ? 0 : clamp01((position - left.location) / (right.location - left.location));
+    const color = a && b ? rgbToCss(a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t) : left.color;
+    let opacity: number | undefined;
+    if (opacityStops.length > 0) {
+      const opacityRightIndex = opacityStops.findIndex((stop) => stop.location >= position);
+      const opacityRight = opacityStops[opacityRightIndex < 0 ? opacityStops.length - 1 : opacityRightIndex]!;
+      const opacityLeft = opacityStops[Math.max(0, opacityRightIndex - 1)] ?? opacityRight;
+      const amount = opacityRight.location === opacityLeft.location
+        ? 0
+        : clamp01((position - opacityLeft.location) / (opacityRight.location - opacityLeft.location));
+      opacity = clamp01(opacityLeft.opacity + (opacityRight.opacity - opacityLeft.opacity) * amount);
+    }
+    return { position, color, ...(opacity !== undefined ? { opacity } : {}) };
+  });
+}
+
+function psdGradientOverlayToUdd(value: unknown): Extract<UddFill, { type: 'gradient' }> | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const overlay = value as {
+    present?: boolean;
+    enabled?: boolean;
+    opacity?: number;
+    reverse?: boolean;
+    type?: string;
+    angle?: number;
+    gradient?: unknown;
+  };
+  if (overlay.present === false || overlay.enabled === false) return undefined;
+  const raw = overlay.gradient as
+    | {
+        type?: string;
+        colorStops?: Array<{ color?: Color; location?: number }>;
+        opacityStops?: Array<{ opacity?: number; location?: number }>;
+      }
+    | undefined;
+  if (!raw || raw.type !== 'solid' || !Array.isArray(raw.colorStops) || raw.colorStops.length === 0) return undefined;
+  const reversePosition = (location: number): number => (overlay.reverse ? clamp01(1 - location) : clamp01(location));
+  const colorStops = raw.colorStops
+    .map((stop) => ({
+      location: reversePosition(typeof stop.location === 'number' ? stop.location : 0),
+      color: colorToCss(stop.color) ?? '#000000'
+    }))
+    .sort((a, b) => a.location - b.location);
+  const opacityStops = (Array.isArray(raw.opacityStops) ? raw.opacityStops : [])
+    .map((stop) => ({
+      location: reversePosition(typeof stop.location === 'number' ? stop.location : 0),
+      opacity: clamp01(typeof stop.opacity === 'number' ? stop.opacity : 1)
+    }))
+    .sort((a, b) => a.location - b.location);
+  if (colorStops.length === 0) return undefined;
+  const stops = interpolateGradientStops(colorStops, opacityStops);
+  const style = overlay.type ?? 'linear';
+  const gradientType =
+    style === 'linear' ? 'linear' : style === 'radial' ? 'radial' : style === 'angle' ? 'angular' : undefined;
+  if (!gradientType) return undefined;
+  const rawAngle = typeof overlay.angle === 'number' ? overlay.angle : 90;
+  const cssAngle = (((90 - rawAngle) % 360) + 360) % 360;
+  const radians = ((cssAngle - 90) * Math.PI) / 180;
+  const dx = Math.cos(radians) / 2;
+  const dy = Math.sin(radians) / 2;
+  return {
+    type: 'gradient',
+    gradientType,
+    from: { x: 0.5 - dx, y: 0.5 - dy },
+    to: { x: 0.5 + dx, y: 0.5 + dy },
+    stops,
+    ...(typeof overlay.opacity === 'number' ? { opacity: clamp01(overlay.opacity) } : {})
+  };
+}
+
+function psdStrokeEffectToUdd(value: unknown): UddTextStroke | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const effect = value as {
+    present?: boolean;
+    enabled?: boolean;
+    fillType?: string;
+    position?: string;
+    opacity?: number;
+    size?: unknown;
+    color?: Color;
+  };
+  if (effect.present === false || effect.enabled === false) return undefined;
+  if (effect.fillType && effect.fillType !== 'color') return undefined;
+  const color = colorToCss(effect.color);
+  const width = unitValue(effect.size, 0);
+  if (!color || !(width > 0)) return undefined;
+  const position =
+    effect.position === 'inside' || effect.position === 'outside' || effect.position === 'center'
+      ? effect.position
+      : 'center';
+  return {
+    color,
+    width,
+    position,
+    ...(typeof effect.opacity === 'number' ? { opacity: clamp01(effect.opacity) } : {})
+  };
+}
+
+function extractPsdTextStyleEffects(effects: LayerEffectsInfo | undefined): {
+  fillGradient?: Extract<UddFill, { type: 'gradient' }>;
+  stroke?: UddTextStroke;
+  consumedGradient: boolean;
+  consumedStroke: boolean;
+} {
+  if (!effects) return { consumedGradient: false, consumedStroke: false };
+  const gradientList = (
+    Array.isArray(effects.gradientOverlay)
+      ? effects.gradientOverlay
+      : effects.gradientOverlay
+        ? [effects.gradientOverlay]
+        : []
+  ) as unknown[];
+  const gradientEffect = gradientList.find((item) => {
+    if (!item || typeof item !== 'object') return false;
+    const record = item as { present?: boolean; enabled?: boolean };
+    return record.present !== false && record.enabled !== false;
+  });
+  const fillGradient = gradientEffect ? psdGradientOverlayToUdd(gradientEffect) : undefined;
+  const strokeList = (
+    Array.isArray(effects.stroke) ? effects.stroke : effects.stroke ? [effects.stroke] : []
+  ) as unknown[];
+  const strokeEffect = strokeList.find((item) => {
+    if (!item || typeof item !== 'object') return false;
+    const record = item as { present?: boolean; enabled?: boolean };
+    return record.present !== false && record.enabled !== false;
+  });
+  const stroke = strokeEffect ? psdStrokeEffectToUdd(strokeEffect) : undefined;
+  return {
+    ...(fillGradient ? { fillGradient } : {}),
+    ...(stroke ? { stroke } : {}),
+    consumedGradient: Boolean(fillGradient),
+    consumedStroke: Boolean(stroke)
+  };
+}
+
 function parseEffectsFromPsd(
   effects: LayerEffectsInfo | undefined,
   nodeId: string,
@@ -381,7 +529,8 @@ function parseEffectsFromPsd(
       y: Number(y.toFixed(3)),
       blur: Math.max(0, unitValue(value.size, 0)),
       ...(value.choke !== undefined ? { spread: unitValue(value.choke, 0) } : {}),
-      ...(value.opacity !== undefined ? { opacity: clamp01(value.opacity) } : {})
+      ...(value.opacity !== undefined ? { opacity: clamp01(value.opacity) } : {}),
+      ...(typeof value.blendMode === 'string' && value.blendMode !== '' ? { blendMode: value.blendMode } : {})
     });
   };
   for (const shadowValue of Array.isArray(effects.dropShadow) ? effects.dropShadow : []) shadow(shadowValue, 'shadow');
@@ -395,6 +544,12 @@ function parseEffectsFromPsd(
     unsupportedEffects.push('gradientOverlay');
   }
   if (effects.patternOverlay?.present && effects.patternOverlay.enabled !== false) unsupportedEffects.push('patternOverlay');
+  if (
+    (Array.isArray(effects.stroke) && effects.stroke.some((effect) => effect.present !== false && effect.enabled !== false)) ||
+    (effects.stroke && !Array.isArray(effects.stroke))
+  ) {
+    unsupportedEffects.push('stroke');
+  }
   for (const name of unsupportedEffects) {
     out.push({ type: 'unknown', name: `psd-${name}` });
     unsupported.push({
@@ -422,6 +577,7 @@ interface LayerEffectShadowLike {
   distance?: unknown;
   color?: Color;
   opacity?: number;
+  blendMode?: string;
   choke?: unknown;
 }
 
@@ -589,7 +745,18 @@ async function convertLayer(
     extensions: { psd: { rawRef } }
   };
 
-  const effects = parseEffectsFromPsd(layer.effects, id, rawRef, ctx.degraded, ctx.unsupported);
+  const textStyleEffects = layer.text
+    ? extractPsdTextStyleEffects(layer.effects)
+    : { consumedGradient: false, consumedStroke: false };
+  const remainingEffects =
+    layer.effects && (textStyleEffects.consumedGradient || textStyleEffects.consumedStroke)
+      ? ({
+          ...layer.effects,
+          ...(textStyleEffects.consumedGradient ? { gradientOverlay: undefined } : {}),
+          ...(textStyleEffects.consumedStroke ? { stroke: undefined } : {})
+        } as LayerEffectsInfo)
+      : layer.effects;
+  const effects = parseEffectsFromPsd(remainingEffects, id, rawRef, ctx.degraded, ctx.unsupported);
   let fills: UddFill[] = [];
   const strokes: UddStroke[] = [];
   const vectorFill = parseVectorFill(layer.vectorFill);
@@ -652,7 +819,18 @@ async function convertLayer(
   // Text layers take precedence over their raster preview.
   if (layer.text && typeof layer.text.text === 'string') {
     const fontSize = layer.text.style?.fontSize ?? 12;
-    const runs = parseTextRuns(layer);
+    const runs = parseTextRuns(layer).map((run) =>
+      textStyleEffects.fillGradient || textStyleEffects.stroke
+        ? {
+            ...run,
+            style: {
+              ...(run.style ?? {}),
+              ...(textStyleEffects.fillGradient ? { fillGradient: textStyleEffects.fillGradient } : {}),
+              ...(textStyleEffects.stroke ? { stroke: textStyleEffects.stroke } : {})
+            }
+          }
+        : run
+    );
     let textFrame = frame;
     if (textFrame.width <= 0 || textFrame.height <= 0) {
       const lines = layer.text.text.split(/\r?\n/);

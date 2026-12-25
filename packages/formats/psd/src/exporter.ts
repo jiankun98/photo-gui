@@ -274,20 +274,122 @@ function shadowToPsd(effect: UddShadowEffect): Record<string, unknown> {
   }
   return {
     present: true,
+    showInDialog: true,
     enabled: true,
-    blendMode: 'multiply',
+    blendMode: effect.blendMode && PSD_BLEND_MODES.has(effect.blendMode) ? effect.blendMode : 'multiply',
     size: { units: 'Pixels', value: effect.blur },
     distance: { units: 'Pixels', value: Number(distance.toFixed(3)) },
     angle: Number(angle.toFixed(3)),
     color: { r: color.r, g: color.g, b: color.b },
     opacity: (effect.opacity ?? 1) * color.a,
-    ...(effect.spread ? { choke: { units: 'Pixels', value: effect.spread } } : {})
+    useGlobalLight: false,
+    antialiased: true,
+    noise: 0,
+    choke: { units: 'Pixels', value: effect.spread ?? 0 },
+    layerConceals: true,
+    // Photoshop expects a contour; ag-psd writes an empty curve when omitted.
+    contour: {
+      name: 'Linear',
+      curve: [
+        { x: 0, y: 0 },
+        { x: 255, y: 255 }
+      ]
+    }
+  };
+}
+
+function cssAngleOfGradient(fill: NonNullable<UddTextStyle['fillGradient']>): number {
+  if (!fill.from || !fill.to) return 180;
+  const angle = (Math.atan2(fill.to.x - fill.from.x, -(fill.to.y - fill.from.y)) * 180) / Math.PI;
+  return Number.isFinite(angle) ? angle : 180;
+}
+
+function gradientOverlayFromUdd(fill: NonNullable<UddTextStyle['fillGradient']>): Record<string, unknown> {
+  const stops = fill.stops
+    .slice()
+    .sort((a, b) => a.position - b.position)
+    .map((stop) => {
+      const color = parseColor(stop.color) ?? { r: 0, g: 0, b: 0, a: 1 };
+      return {
+        color,
+        position: Math.max(0, Math.min(1, stop.position)),
+        opacity: Math.max(0, Math.min(1, (stop.opacity ?? 1) * color.a))
+      };
+    });
+  const effective =
+    stops.length >= 2
+      ? stops
+      : stops.length === 1
+        ? [{ ...stops[0]!, position: 0 }, { ...stops[0]!, position: 1 }]
+        : [
+            { color: { r: 0, g: 0, b: 0, a: 1 }, position: 0, opacity: 1 },
+            { color: { r: 255, g: 255, b: 255, a: 1 }, position: 1, opacity: 1 }
+          ];
+  const cssAngle = cssAngleOfGradient(fill);
+  // Photoshop's gradient overlay angle uses the counter-clockwise convention
+  // (0deg right, 90deg up) and expects signed angles (-180..180);
+  // css = 90 - photoshop, so photoshop = 90 - css.
+  const rawAngle = 90 - cssAngle;
+  let angle = ((rawAngle % 360) + 360) % 360;
+  if (angle > 180) angle -= 360;
+  angle = Number(angle.toFixed(3));
+  const type = fill.gradientType === 'radial' ? 'radial' : fill.gradientType === 'angular' ? 'angle' : 'linear';
+  return {
+    present: true,
+    showInDialog: true,
+    enabled: true,
+    blendMode: 'normal',
+    opacity: fill.opacity ?? 1,
+    align: true,
+    scale: 1,
+    dither: false,
+    reverse: false,
+    type,
+    angle,
+    offset: { x: 0, y: 0 },
+    gradient: {
+      name: 'canvas-gui gradient',
+      type: 'solid',
+      smoothness: 1,
+      colorStops: effective.map((stop) => ({
+        color: { r: stop.color.r, g: stop.color.g, b: stop.color.b },
+        location: stop.position,
+        midpoint: 0.5
+      })),
+      opacityStops: effective.map((stop) => ({
+        opacity: stop.opacity,
+        location: stop.position,
+        midpoint: 0.5
+      }))
+    }
+  };
+}
+
+function textStrokeEffectFromUdd(stroke: NonNullable<UddTextStyle['stroke']>): Record<string, unknown> {
+  const color = parseColor(stroke.color) ?? { r: 0, g: 0, b: 0, a: 1 };
+  return {
+    present: true,
+    showInDialog: true,
+    enabled: true,
+    position: stroke.position === 'inside' || stroke.position === 'outside' ? stroke.position : 'center',
+    fillType: 'color',
+    blendMode: 'normal',
+    opacity: (stroke.opacity ?? 1) * color.a,
+    size: { units: 'Pixels', value: stroke.width },
+    color: { r: color.r, g: color.g, b: color.b }
   };
 }
 
 function effectsFromUdd(node: UddNode, ctx: ExportCtx): LayerEffectsInfo | undefined {
   const dropShadow: Record<string, unknown>[] = [];
   const innerShadow: Record<string, unknown>[] = [];
+  const gradientOverlay: Record<string, unknown>[] = [];
+  const stroke: Record<string, unknown>[] = [];
+  if (node.kind === 'text') {
+    const textStyle = node.text.runs[0]?.style;
+    if (textStyle?.fillGradient) gradientOverlay.push(gradientOverlayFromUdd(textStyle.fillGradient));
+    if (textStyle?.stroke && textStyle.stroke.width > 0) stroke.push(textStrokeEffectFromUdd(textStyle.stroke));
+  }
   for (const effect of node.effects ?? []) {
     if (effect.enabled === false) continue;
     if (effect.type === 'shadow') dropShadow.push(shadowToPsd(effect));
@@ -314,10 +416,16 @@ function effectsFromUdd(node: UddNode, ctx: ExportCtx): LayerEffectsInfo | undef
       });
     }
   }
-  if (dropShadow.length === 0 && innerShadow.length === 0) return undefined;
+  if (dropShadow.length === 0 && innerShadow.length === 0 && gradientOverlay.length === 0 && stroke.length === 0) {
+    return undefined;
+  }
   return {
     ...(dropShadow.length > 0 ? { dropShadow: dropShadow as unknown as LayerEffectsInfo['dropShadow'] } : {}),
-    ...(innerShadow.length > 0 ? { innerShadow: innerShadow as unknown as LayerEffectsInfo['innerShadow'] } : {})
+    ...(innerShadow.length > 0 ? { innerShadow: innerShadow as unknown as LayerEffectsInfo['innerShadow'] } : {}),
+    ...(gradientOverlay.length > 0
+      ? { gradientOverlay: gradientOverlay as unknown as LayerEffectsInfo['gradientOverlay'] }
+      : {}),
+    ...(stroke.length > 0 ? { stroke: stroke as unknown as LayerEffectsInfo['stroke'] } : {})
   };
 }
 
@@ -353,11 +461,23 @@ function textStyleFromUdd(
   if (color) {
     const fillColor: Color = { r: color.r, g: color.g, b: color.b };
     result.fillColor = fillColor;
+  } else if (style?.fillGradient?.stops[0]) {
+    const fallback = parseColor(style.fillGradient.stops[0].color);
+    if (fallback) result.fillColor = { r: fallback.r, g: fallback.g, b: fallback.b };
   }
   if (style?.textDecoration === 'underline') result.underline = true;
   if (style?.textDecoration === 'line-through') result.strikethrough = true;
   if (style?.fontStyle === 'italic') result.fauxItalic = true;
-  if (typeof style?.fontWeight === 'number' && style.fontWeight >= 600) result.fauxBold = true;
+  const fontAsset = style?.fontFamily
+    ? fonts.find((item) => item.family === style.fontFamily || item.id === style.fontFamily)
+    : undefined;
+  if (
+    typeof style?.fontWeight === 'number' &&
+    style.fontWeight >= 600 &&
+    (fontAsset?.weight === undefined || Math.abs(fontAsset.weight - style.fontWeight) >= 100)
+  ) {
+    result.fauxBold = true;
+  }
   if (typeof style?.letterSpacing === 'number' && style.fontSize && style.fontSize > 0) {
     // Photoshop expects integer thousandths of an em. Fractional tracking can break text edits.
     result.tracking = Math.round((style.letterSpacing / style.fontSize) * 1000);
@@ -1037,6 +1157,7 @@ async function convertNode(
     const docFonts = ctx.document.assets.fonts ?? [];
     const baseStyle = textStyleFromUdd(runs[0]?.style, docFonts);
     const paragraphStyle = paragraphStyleFromUdd(runs[0]?.style);
+    const effects = effectsFromUdd(node, ctx);
     const style = runs[0]?.style;
     const fontSize = style?.fontSize ?? 16;
     const metrics = await textFontMetrics(style, ctx) ?? { ascent: 0.8, descent: 0.2, lineGap: 0 };
@@ -1086,6 +1207,7 @@ async function convertNode(
     const layer: Layer = {
       ...base,
       ...preview,
+      ...(effects ? { effects } : {}),
       name: node.name,
       text: {
         text,

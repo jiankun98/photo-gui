@@ -93,6 +93,7 @@ export interface UddShadowEffect {
   blur: number;
   spread?: number;
   opacity?: number;
+  blendMode?: string;
   enabled?: boolean;
 }
 
@@ -119,6 +120,13 @@ export interface UddNodeSource {
   dirty?: boolean;
 }
 
+export interface UddTextStroke {
+  color: string;
+  width: number;
+  position?: 'center' | 'inside' | 'outside';
+  opacity?: number;
+}
+
 export interface UddTextStyle {
   fontFamily?: string;
   fontSize?: number;
@@ -130,6 +138,10 @@ export interface UddTextStyle {
   textAlign?: 'left' | 'center' | 'right' | 'justify';
   textDecoration?: 'none' | 'underline' | 'line-through';
   verticalAlign?: 'top' | 'center' | 'bottom';
+  /** Gradient fill for glyphs (PSD Gradient Overlay / CSS background-clip: text). */
+  fillGradient?: UddGradientFill;
+  /** Outline stroke around glyphs (PSD Stroke effect / CSS -webkit-text-stroke). */
+  stroke?: UddTextStroke;
   extensions?: Record<string, unknown>;
 }
 

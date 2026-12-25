@@ -440,7 +440,9 @@ function textStyleFromUdd(
       style?.fontWeight,
       style?.fontStyle,
       style?.color,
-      style?.textDecoration
+      style?.textDecoration,
+      style?.fillGradient,
+      style?.stroke
     ]);
   const firstSignature = signature(first);
   const differs = styledRuns.some((run) => signature(run.style) !== firstSignature);
@@ -987,6 +989,16 @@ export async function projectUddToScene(
         delete style.boxShadow;
         const color = normalizeColor(textStyle.color) ?? firstSolidColor(node.fills) ?? '#000000';
         style.color = color;
+        if (textStyle.fillGradient) {
+          style.backgroundImage = gradientCss(textStyle.fillGradient);
+          style.backgroundClip = 'text';
+          style.WebkitBackgroundClip = 'text';
+          style.WebkitTextFillColor = 'transparent';
+        }
+        if (textStyle.stroke && textStyle.stroke.width > 0) {
+          style.WebkitTextStrokeWidth = `${Math.max(0, textStyle.stroke.width)}px`;
+          style.WebkitTextStrokeColor = colorWithOpacity(textStyle.stroke.color, textStyle.stroke.opacity);
+        }
         style.fontSize = textStyle.fontSize ?? 16;
         style.fontWeight = textStyle.fontWeight ?? resolved.asset.weight;
         if (textStyle.fontStyle) style.fontStyle = textStyle.fontStyle;

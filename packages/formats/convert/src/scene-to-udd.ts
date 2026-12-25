@@ -29,6 +29,7 @@ import {
   type UddImageAsset,
   type UddNode,
   type UddStroke,
+  type UddTextStroke,
   type UddUnsupportedFeature
 } from '@canvas-gui/document';
 import { toCssPropertyName, type Frame, type SceneNode, type StyleMap } from '@canvas-gui/core/schema';
@@ -280,7 +281,7 @@ function shadowEffects(value: unknown): UddEffect[] | undefined {
     if (lengths.length < 2 || lengths.length > 4 || lengths.some((part) => !/^(?:-?[\d.]+px|0)$/.test(part))) return undefined;
     const [x = 0, y = 0, blur = 0, spread = 0] = lengths.map((part) => Number.parseFloat(part));
     if (blur < 0) return undefined;
-    effects.push({ type: inset ? 'inner-shadow' : 'shadow', x, y, blur, spread, color });
+    effects.push({ type: inset ? 'inner-shadow' : 'shadow', x, y, blur, spread, color, blendMode: 'normal' });
   }
   return effects;
 }
@@ -291,6 +292,200 @@ function shadowPadding(effects: UddEffect[] | undefined): number {
       ? 3 * effect.blur + Math.abs(effect.spread ?? 0) + Math.max(Math.abs(effect.x), Math.abs(effect.y))
       : 0
   )));
+}
+
+function textPreviewStyle(style: StyleMap, fallbackColor: string | undefined): StyleMap {
+  const preview: StyleMap = { ...style };
+  for (const key of [
+    'filter',
+    'textShadow',
+    'backgroundImage',
+    'background',
+    'backgroundClip',
+    'WebkitBackgroundClip',
+    'WebkitTextFillColor',
+    'webkitTextFillColor',
+    'WebkitTextStroke',
+    'WebkitTextStrokeWidth',
+    'WebkitTextStrokeColor',
+    'webkitTextStroke',
+    'webkitTextStrokeWidth',
+    'webkitTextStrokeColor',
+    'textStroke'
+  ]) {
+    delete preview[key];
+  }
+  if (fallbackColor !== undefined) preview.color = fallbackColor;
+  return preview;
+}
+
+function isTransparentCssColor(value: unknown): boolean {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim().toLowerCase();
+  if (trimmed === 'transparent') return true;
+  const parsed = parseColor(trimmed);
+  return parsed !== undefined && parsed.a <= 0.001;
+}
+
+function parseTextShadowEffects(value: unknown): { effects: UddEffect[]; valid: boolean } {
+  if (typeof value !== 'string' || value.trim() === '' || value.trim().toLowerCase() === 'none') {
+    return { effects: [], valid: true };
+  }
+  const effects = shadowEffects(value);
+  return effects ? { effects, valid: true } : { effects: [], valid: false };
+}
+
+function parseFilterDropShadows(value: unknown): { effects: UddEffect[]; unsupported: boolean } {
+  if (typeof value !== 'string' || value.trim() === '' || value.trim().toLowerCase() === 'none') {
+    return { effects: [], unsupported: false };
+  }
+  const source = value.trim();
+  const rawEffects: UddEffect[] = [];
+  let unsupported = false;
+  let index = 0;
+  while (index < source.length) {
+    while (index < source.length && /\s/.test(source[index]!)) index += 1;
+    const start = index;
+    while (index < source.length && /[\w-]/.test(source[index]!)) index += 1;
+    const name = source.slice(start, index);
+    if (!name || source[index] !== '(') {
+      unsupported = true;
+      break;
+    }
+    const begin = index + 1;
+    let depth = 1;
+    index += 1;
+    while (index < source.length && depth > 0) {
+      if (source[index] === '(') depth += 1;
+      else if (source[index] === ')') depth -= 1;
+      index += 1;
+    }
+    if (depth !== 0) {
+      unsupported = true;
+      break;
+    }
+    const argument = source.slice(begin, index - 1).trim();
+    if (name.toLowerCase() !== 'drop-shadow') {
+      unsupported = true;
+      continue;
+    }
+    const parsed = shadowEffects(argument);
+    if (!parsed) unsupported = true;
+    else rawEffects.push(...parsed);
+  }
+  // CSS drop-shadow filters chain: each shadow is cast from the previous result
+  // (including its shadows). Expand the chain into independent shadow copies so
+  // Photoshop's multiple Drop Shadow effects reproduce the stacked extrusion.
+  const effects: UddEffect[] = [];
+  let silhouette: { x: number; y: number }[] = [{ x: 0, y: 0 }];
+  const seen = new Set(['0,0']);
+  for (const effect of rawEffects) {
+    if (effect.type !== 'shadow' && effect.type !== 'inner-shadow') {
+      effects.push(effect);
+      continue;
+    }
+    const parsedColor = parseColor(effect.color);
+    const blur = effect.blur ?? 0;
+    const alpha = parsedColor?.a ?? 1;
+    if (effect.type === 'shadow' && blur <= 0 && alpha >= 0.999) {
+      const additions: { x: number; y: number }[] = [];
+      for (const point of silhouette) {
+        const nx = effect.x + point.x;
+        const ny = effect.y + point.y;
+        const key = `${Number(nx.toFixed(3))},${Number(ny.toFixed(3))}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        additions.push({ x: nx, y: ny });
+      }
+      for (const point of additions) effects.push({ ...effect, x: point.x, y: point.y });
+      silhouette = [...silhouette, ...additions];
+    } else {
+      const extent = effect.y >= 0
+        ? Math.max(0, ...silhouette.map((point) => point.y))
+        : Math.min(0, ...silhouette.map((point) => point.y));
+      effects.push({ ...effect, y: effect.y + extent });
+    }
+  }
+  return { effects, unsupported };
+}
+
+function textClipFlag(style: StyleMap): boolean {
+  return (
+    (typeof style.backgroundClip === 'string' && /text/i.test(style.backgroundClip)) ||
+    (typeof style.WebkitBackgroundClip === 'string' && /text/i.test(style.WebkitBackgroundClip))
+  );
+}
+
+function parseTextGradientFill(style: StyleMap): Extract<UddFill, { type: 'gradient' }> | undefined {
+  if (!textClipFlag(style)) return undefined;
+  const fillColor = style.WebkitTextFillColor ?? style.webkitTextFillColor ?? style.color;
+  if (!isTransparentCssColor(fillColor)) return undefined;
+  const image =
+    typeof style.backgroundImage === 'string' && style.backgroundImage.trim() !== 'none'
+      ? style.backgroundImage.trim()
+      : typeof style.background === 'string'
+        ? style.background.trim()
+        : '';
+  if (!image || splitCssLayers(image).length !== 1 || !/linear-gradient\(/i.test(image)) return undefined;
+  const gradient = parseLinearGradient(image);
+  return gradient && gradient.type === 'gradient' ? gradient : undefined;
+}
+
+function parseTextStrokeStyle(style: StyleMap): { stroke?: UddTextStroke; valid: boolean } {
+  const shorthandRaw = style.WebkitTextStroke ?? style.webkitTextStroke ?? style.textStroke;
+  const shorthand = typeof shorthandRaw === 'string' ? shorthandRaw.trim() : '';
+  let width = parsePx(style.WebkitTextStrokeWidth ?? style.webkitTextStrokeWidth);
+  let color =
+    typeof style.WebkitTextStrokeColor === 'string'
+      ? style.WebkitTextStrokeColor.trim()
+      : typeof style.webkitTextStrokeColor === 'string'
+        ? style.webkitTextStrokeColor.trim()
+        : undefined;
+  const hasShorthand = shorthand !== '' && shorthand.toLowerCase() !== 'none';
+  if (hasShorthand) {
+    for (const token of shorthand.split(/\s+/)) {
+      const px = parsePx(token);
+      if (px !== undefined) {
+        width ??= px;
+        continue;
+      }
+      if (parseColor(token)) {
+        color ??= token;
+        continue;
+      }
+      return { valid: false };
+    }
+  }
+  if (!hasShorthand && width === undefined && color === undefined) return { valid: true };
+  width ??= 0;
+  if (width <= 0) return { valid: true };
+  if (!color && typeof style.color === 'string') color = style.color.trim();
+  if (!color || !parseColor(color)) return { valid: false };
+  return { stroke: { color, width, position: 'center' }, valid: true };
+}
+
+function unsupportedTextStyleReason(
+  style: StyleMap,
+  status: { gradient: boolean; shadowsValid: boolean; filterUnsupported: boolean; strokeValid: boolean }
+): string | undefined {
+  const backgroundImage =
+    typeof style.backgroundImage === 'string' && style.backgroundImage.trim() !== '' && style.backgroundImage.trim() !== 'none'
+      ? style.backgroundImage.trim()
+      : '';
+  const background = typeof style.background === 'string' ? style.background.trim() : '';
+  if ((backgroundImage !== '' || background !== '') && !status.gradient) {
+    return textClipFlag(style) ? 'text-gradient' : 'text-background';
+  }
+  if (!status.shadowsValid) return 'text-shadow';
+  if (status.filterUnsupported) return 'filter';
+  if (!status.strokeValid) return 'text-stroke';
+  const fill = style.WebkitTextFillColor ?? style.webkitTextFillColor;
+  if (isTransparentCssColor(fill) && !status.gradient) return 'text-fill';
+  const writingMode = typeof style.writingMode === 'string' ? style.writingMode.trim() : '';
+  if (writingMode !== '' && !/^(horizontal-tb|horizontal|normal|initial|inherit|unset|revert)$/i.test(writingMode)) {
+    return 'writing-mode';
+  }
+  return undefined;
 }
 
 function strokeFromStyle(style: StyleMap): UddStroke | undefined {
@@ -620,14 +815,55 @@ export async function importSceneToUdd(
     }
 
     if (node.type === 'text') {
+      const textShadow = parseTextShadowEffects(style.textShadow);
+      const filterShadows = parseFilterDropShadows(style.filter);
+      const textEffects = [...textShadow.effects, ...filterShadows.effects];
       if (options.rasterizeText && options.rasterize) {
         // 文字以像素交付：不需要对方安装字体，代价是目标文件里不可再编辑。
-        return registerRaster({ ...node, style }, frame, 'text-font-not-embedded', shadowPadding(shadowEffects(style.textShadow)));
+        return registerRaster({ ...node, style }, frame, 'text-font-not-embedded', shadowPadding(textEffects));
       }
-      recordIgnoredStyles(['fontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'color', 'lineHeight', 'letterSpacing',
-        'textAlign', 'verticalAlign', 'textDecoration', 'textDecorationLine']);
+      const gradient = parseTextGradientFill(style);
+      const strokeResult = parseTextStrokeStyle(style);
+      const unsupported = unsupportedTextStyleReason(style, {
+        gradient: Boolean(gradient),
+        shadowsValid: textShadow.valid,
+        filterUnsupported: filterShadows.unsupported,
+        strokeValid: strokeResult.valid
+      });
+      if (unsupported && options.rasterize) {
+        const raster = await registerRaster(
+          { ...node, style },
+          frame,
+          `text-style:${unsupported}`,
+          shadowPadding(textEffects)
+        );
+        if (raster) return raster;
+      }
+      const supported = [
+        'fontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'color', 'lineHeight', 'letterSpacing',
+        'textAlign', 'verticalAlign', 'textDecoration', 'textDecorationLine',
+        'whiteSpace', 'overflowWrap', 'wordBreak', 'textOverflow'
+      ];
+      if (textShadow.valid) supported.push('textShadow');
+      if (!filterShadows.unsupported) supported.push('filter');
+      if (gradient) {
+        supported.push('backgroundImage', 'background', 'backgroundClip', 'WebkitBackgroundClip', 'WebkitTextFillColor');
+      } else if (typeof style.WebkitTextFillColor === 'string' &&
+        !isTransparentCssColor(style.WebkitTextFillColor) && parseColor(style.WebkitTextFillColor)) {
+        supported.push('WebkitTextFillColor');
+      }
+      if (strokeResult.valid) supported.push('WebkitTextStroke', 'WebkitTextStrokeWidth', 'WebkitTextStrokeColor', 'textStroke');
+      if (unsupported !== 'writing-mode') supported.push('writingMode');
+      recordIgnoredStyles(supported);
       const font = fontFamilyOf(node, contents, resolvedFontNames);
       const text = typeof (node as { text?: unknown }).text === 'string' ? (node as { text: string }).text : '';
+      const rawFillColor = style.WebkitTextFillColor ?? style.webkitTextFillColor;
+      const solidFillColor =
+        typeof rawFillColor === 'string' && !isTransparentCssColor(rawFillColor) && parseColor(rawFillColor)
+          ? rawFillColor
+          : typeof style.color === 'string'
+            ? style.color
+            : undefined;
       const runStyle = {
         ...(font.family ? { fontFamily: font.family } : {}),
         ...(parseStyleNumber(style.fontSize) !== undefined ? { fontSize: parseStyleNumber(style.fontSize) } : {}),
@@ -637,7 +873,9 @@ export async function importSceneToUdd(
             ? { fontWeight: font.weight }
             : {}),
         ...(style.fontStyle === 'italic' ? { fontStyle: 'italic' as const } : {}),
-        ...(typeof style.color === 'string' ? { color: style.color } : {}),
+        ...(gradient?.stops[0]?.color ?? solidFillColor ? { color: gradient?.stops[0]?.color ?? solidFillColor } : {}),
+        ...(gradient ? { fillGradient: gradient } : {}),
+        ...(strokeResult.stroke ? { stroke: strokeResult.stroke } : {}),
         ...(textLineHeight(style.lineHeight, style.fontSize) !== undefined ? { lineHeight: textLineHeight(style.lineHeight, style.fontSize) } : {}),
         ...(parsePx(style.letterSpacing) !== undefined ? { letterSpacing: parsePx(style.letterSpacing) } : {}),
         ...(textAlignOf(style.textAlign) ? { textAlign: textAlignOf(style.textAlign) } : {}),
@@ -653,11 +891,18 @@ export async function importSceneToUdd(
         });
       }
       const preview = options.textPreviews && options.rasterize
-        ? await registerRaster({ ...node, style }, frame, 'text-preview', shadowPadding(shadowEffects(style.textShadow)), true)
+        ? await registerRaster(
+            { ...node, style: textPreviewStyle(style, typeof runStyle.color === 'string' ? runStyle.color : undefined) },
+            frame,
+            'text-preview',
+            0,
+            true
+          )
         : undefined;
       const runs = [{ text, style: runStyle }];
       return {
         ...common,
+        ...(textEffects.length > 0 ? { effects: textEffects } : {}),
         kind: 'text',
         text: {
           runs,

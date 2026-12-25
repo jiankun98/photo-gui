@@ -26,6 +26,17 @@ console.log(exported.data.bytes, exported.data.degraded);
 - 显式传入 `generateTextLayout` 或 `preserveNativeTextLayout` 时仍走原有文字排版流程。要强制重建未修改文件，传 `preserveOriginal: false`。
 - 导入时保存的内容指纹会随 UDD 一起持久化，JSON 序列化后仍可识别未修改文件。升级前导入的旧文档没有指纹，仍按原方式重建。
 
+## 通用文本样式：渐变、描边、阴影与旋转
+
+PSD 与 CGPKG/Scene 之间往返支持以下可直接用于案例图的通用文字样式：
+
+- 纯色文字与旋转（`node.rotation`）；
+- 文字渐变填充：CSS `background-image: linear-gradient(...)` + `background-clip: text` + `-webkit-text-fill-color: transparent` 对应 PSD `Gradient Overlay` 效果；支持任意 CSS 角度的线性渐变、颜色与透明度停止点；
+- 文字描边：CSS `-webkit-text-stroke` / `-webkit-text-stroke-width` / `-webkit-text-stroke-color` 对应 PSD 文字层的 `Stroke` 效果，居中描边，支持颜色、宽度与透明度；
+- 文字阴影：`text-shadow` 与 `filter: drop-shadow(...)` 都可映射为多个 PSD 投影效果，使用正常混合模式并保留偏移、模糊和颜色/透明度。
+
+其他无法结构化的文字样式（如径向/锥形渐变文字、`blur()` 等非 `drop-shadow` 滤镜、竖排 `writing-mode`、文字层背景）在提供 `--rasterize` 时会**按节点自动栅格化为图片图层**，并在 `degraded` 中记录 `scene.text` / `rasterize`；没有栅格化器时保留可编辑文字并记录忽略的 CSS 属性。基础通用样式已验证可生成可编辑 PSD 文字与 `Txt2`；Photoshop 实机外观复核仍待补。
+
 ## 默认从字体生成 Txt2
 
 导出含可编辑文字的 PSD 或 PSB 时，会自动尝试生成文档级 Txt2。需要提供字体文件所在的资产存储，无需源 PSD。命令行示例在仓库根目录构建后运行。
