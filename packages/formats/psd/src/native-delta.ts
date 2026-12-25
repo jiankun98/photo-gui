@@ -4,9 +4,9 @@
  * Final layer order/structure follows the rebuilt export. For every rebuilt layer
  * slot that maps 1:1 to an unchanged UDD node (by original rawRef + shallow digest),
  * we splice the original raw record bytes and original channel blobs back in.
- * Preserved text layers additionally receive the rebuilt `TySh` block so their
- * `TextIndex` matches the rebuilt document `Txt2`; the global `Txt2` block is taken
- * from the rebuilt export (removed entirely when the rebuilt export has none).
+ * When the rebuilt export carries a document `Txt2`, preserved text layers receive
+ * the rebuilt `TySh` so `TextIndex` matches it; when rebuilt has no `Txt2`, original
+ * `TySh` stays verbatim and stale global `Txt2` is omitted.
  * Global header, color mode data, image resources, global mask section and the
  * original composite bytes are kept verbatim. Any mismatch falls back to rebuild.
  */
