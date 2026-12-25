@@ -34,7 +34,7 @@ console.log(exported.data.bytes, exported.data.degraded);
 - 原始图像资源、全局蒙版/文档附加块和合成图保持原字节；
 - 只替换发生变化的图层记录和通道；结果带 `nativeDelta: { preservedLayers, rewrittenLayers }`。
 
-当前限制：只支持 PSD v1（不含 PSB）8 位 RGB、同一图层顺序与结构、且变动层不是文字层；文字变化、增删/重排图层或结构不匹配时自动回退完整重建。合成图字节按要求保留，因此像素变化后的外部缩略图可能滞后，Photoshop 打开时会按图层重新合成。离线验证运行 `node scripts/verify-psd-native-delta.mjs`。
+当前限制：只支持 PSD v1（不含 PSB）8 位 RGB、同一图层顺序与结构、且变动层不是文字层；文字变化、增删/重排图层或结构不匹配时自动回退完整重建。合成图字节按要求保留，因此像素变化后的外部缩略图可能滞后，Photoshop 打开时会按图层重新合成。离线验证运行 `node scripts/verify-psd-native-delta.mjs`；今日全部优化汇总到单张手工空白示例可运行 `node scripts/make-today-sample.mjs`（输出 `artifacts/psd-today/`）。
 
 ## 通用文本样式：渐变、描边、阴影与旋转
 
