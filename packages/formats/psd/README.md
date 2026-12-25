@@ -77,12 +77,16 @@ if (result.ok && result.data) console.log(result.data.degraded);
 
 CLI 保留显式开启开关 `--generate-txt2`，用 `--no-generate-txt2` 关闭。`exportPsd`、`convertDesign`、`exportDesign` 和 MCP 的 `cg_convert` 使用 `generateTextLayout: false` 关闭。关闭后仍导出可编辑文字。使用 `--rasterize` 可以为可编辑文字附带预览。配合 `--rasterize-text` 会把文字转为图片并跳过自动排版，不能同时显式指定 `--generate-txt2`。
 
-- 支持横排点文字、每层单一样式、常用简繁汉字和拉丁字符、显式换行、左中右对齐、旋转及字距。字体须有可识别的 PostScript 名、Unicode cmap 4 或 12 和水平度量表。
+- 支持横排点文字、每层单一样式、常用简繁汉字、拉丁字符及 BMP 常用符号（如 `→ € ¥ © ® ™ ± × ÷ ●`）、显式换行（含空行与尾部换行）、左中右及 `justify-*` 对齐、旋转、字距、下划线（Txt2 键 `16: 2`）与删除线（键 `15: 2`）。字体须有可识别的 PostScript 名、Unicode cmap 4 或 12 和水平度量表。
+- 行高支持数值像素或字符串（`'24px'`、`'1.4'`、`'1.5em'`、`'120%'`、`'normal'`），统一换算为像素 leading，TySh 与 Txt2 保持一致。复杂塑形脚本区（阿拉伯、希伯来、天城文、泰文、缅甸文、组合附加符号等）、混合样式 `styleRuns` 和仿射矩阵仍不支持生成，触发整份回退。
+- 字体资产按 `id` → `postScriptName` → `family`（含大小写容错）查找，多候选按 `fontWeight` 距离与 `fontStyle` 消歧；把 PostScript 名直接写在 `fontFamily` 中也能正确映射到对应字重。
+- 文档资产缺少字体二进制时，可传 `resolveFontBytes`（`exportPsd` / `exportDesign` / `convertDesign` 的同名选项）提供外部字体文件字节（如本机已安装字体）；CLI `cg convert` 与 MCP `cg_convert` 导出 PSD 时默认启用内置系统字体解析器（只读扫描系统字体目录，按 `OS/2.usWeightClass` 匹配字重、内置位标记斜体，不安装或修改任何字体），CLI 可用 `--no-system-fonts` 关闭。
 - 写入 Txt2 版本 13，包含引擎信息、字体版本（如有）、逐行字形和位置。关闭自动字偶距和连字。未实现复杂文字塑形、自动折行及通用的 Photoshop 基线算法。字体仍需另行安装，尤其注意子集字体与本机完整版的字形编号可能不同。
 - 可变字体仅支持单一 `wght` 轴。优先使用文字样式的字重，其次为字体资产声明值，均未指定时采用 `fvar` 默认值。不同字重各有独立的字体记录，不再叠加仿粗。非默认字重需要隐式字形索引的 HVAR，支持 avar 1.0 映射。多轴、越界或无法计算字宽时整份回退。
-- 对包含汉字的可变 TrueType 字体，使用 `gvar` 计算当前字重下 h、p 的轮廓上下界，按 Noto Sans SC 实测关系估计行框。只支持简单轮廓和完整点集的单轴变化，不支持稀疏点插值或中间区域。ASCII 数字使用 GSUB 的 `latn` 默认语言系统下的 `locl` 单字形替换。此路径未覆盖任意脚本、语言或复杂塑形。其他字体的行框仍可能与 Photoshop 不同。
+- 拉丁非 CJK 行框采用 Photoshop 2026 实测关系：外层顶线 `top = (units + sCapHeight)/2`，内层顶线 `innerTop = top`，内层底线 `innerBottom = (units - sCapHeight)/2`，外层底线 `bottom = -head.yMin`（已核对 14 种拉丁字体原生 Txt2）；无 `sCapHeight` 时回退原字体度量。CJK 字体按 `typoAsc` 作顶线，并使用 `gvar` 计算当前字重下 h、p 轮廓上下界作内层行框；CJK 判定改为扫描 `cmap` 是否映射 `U+4E00–9FFF` 汉字（兼容缺少 U+4E00 的子集字体）。
 - `text.variable-font` 的 `experimental-weight-axis` 记录列出实际写入的字重。TySh 单独无法保存此轴值，若 Photoshop 放弃 Txt2，仍可能显示默认实例。可用 `inspectPsdTextLayout` 查看样式的 `designCoordinates`，其顺序对应字体轴顺序。
-- 缺字、缺字体资产、混合样式、空行或回读不一致时，导出器放弃整份 Txt2，按原流程导出，并在 `degraded` 中记录 `text.generated-layout`。没有可编辑文字层时不生成 Txt2。单独指定 `preserveNativeTextLayout: true` 时只尝试保留原生排版。显式将保留和生成都设为 `true` 时按冲突回退。
+- 缺字（字形不在字体中）、复杂塑形、混合样式或回读不一致时，导出器放弃整份 Txt2，按原流程导出，并在 `degraded` 中记录 `text.generated-layout`。没有可编辑文字层时不生成 Txt2。单独指定 `preserveNativeTextLayout: true` 时只尝试保留原生排版。显式将保留和生成都设为 `true` 时按冲突回退。
+- **文字层像素缓存与“打开即见字”**：Photoshop 打开 PSD 时使用文字层自带的像素通道显示，不会自动按 Txt2/TySh 光栅化。若 UDD 没有 `text.preview`（未开 `textPreviews`/`--rasterize`），文字层像素框为空（`degraded` 记录 `text.raster-preview`），虽然文字参数 0 警告且可编辑，画面上需触发一次文字重排（如编辑文字）才显示；从 CLI 带 `--rasterize` 导出 `.cgpkg` 会为可编辑文字附带渲染位图预览，打开即见字。
 
 [Windows Photoshop 2026 实测](../../../后续解决方案评估.md) 中，峰会海报的 35 层和小票海报的 20 层文字首次打开及编辑另存重开均无警告。缺少本机擎天简字体时，峰会海报使用该字体的 3 层仍会报警。验证新字体或新版本时，请在副本上检查图层警告、文字和位置，编辑后另存、关闭再重开。离线自检可运行 `node scripts/verify-psd-generate-txt2.mjs`。
 

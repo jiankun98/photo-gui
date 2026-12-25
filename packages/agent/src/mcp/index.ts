@@ -15,6 +15,7 @@ import { sha256OfBytes, toErrorShape } from '@canvas-gui/core/schema';
 import { convertDesign } from '@canvas-gui/formats-convert';
 import { COMPONENT_EXAMPLES, listComponents, listStyleGroups } from '@canvas-gui/widget';
 import { Project } from '../sdk/project.js';
+import { createSystemFontResolver } from '../cli/system-fonts.js';
 
 export const MCP_SERVER_NAME = 'canvas-gui';
 export const MCP_SERVER_VERSION = '0.1.0';
@@ -791,6 +792,7 @@ export function createMcpServer(): McpServer {
           to,
           generateTextLayout,
           ...(preserveColorMode !== undefined ? { preserveColorMode } : {}),
+          ...(to === 'psd' ? { resolveFontBytes: createSystemFontResolver() } : {}),
           ...(from ? { from } : {}),
           fileName: path.basename(inputPath),
           outputFileName: path.basename(outputPath),

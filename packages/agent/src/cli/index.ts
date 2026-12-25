@@ -15,6 +15,7 @@ import { convertDesign, detectDesignFormat, type SceneRasterizer } from '@canvas
 import { unpackPackage } from '@canvas-gui/core/package/browser';
 import { createNodePackagePreviewRenderer, createNodeRasterizer, resolveChromium } from './node-rasterizer.js';
 import { unpackPackageFile } from '@canvas-gui/core/package';
+import { createSystemFontResolver } from './system-fonts.js';
 import { Project } from '../sdk/project.js';
 
 const EXIT_OK = 0;
@@ -419,6 +420,7 @@ export function createProgram(io: CliIo = defaultIo): Command {
     .option('--no-generate-txt2', 'skip PSD Txt2 generation and keep the original text export path')
     .option('--preserve-color-mode', 'preserve original PSD bit depth and color mode on rebuild (default)')
     .option('--no-preserve-color-mode', 'rebuild PSD as 8-bit RGB even if source used another mode or bit depth')
+    .option('--no-system-fonts', 'do not look up missing font files from installed system fonts for PSD Txt2')
     .requiredOption('--to <format>', 'output format: psd | sketch | figma | cgpkg')
     .option('--output <file>', 'output file path (default: sibling with target extension)')
     .option('--report <file>', 'write JSON conversion report to a file')
@@ -490,6 +492,7 @@ export function createProgram(io: CliIo = defaultIo): Command {
           outputFileName: path.basename(output),
           generateTextLayout: options.generateTxt2,
           preserveColorMode: options.preserveColorMode !== false,
+          ...(to === 'psd' && options.systemFonts !== false ? { resolveFontBytes: createSystemFontResolver() } : {}),
           ...(options.page ? { pageId: String(options.page) } : {}),
           ...(options.frame ? { frameId: String(options.frame) } : {}),
           ...(rasterize ? { rasterize } : {}),

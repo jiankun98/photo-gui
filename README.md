@@ -54,7 +54,9 @@ Canvas 节点需要执行包内脚本，默认跳过并记录在 `unsupported`�
 pnpm cg convert --input ./poster.cgpkg --to psd --output ./poster.psd --rasterize --execute-canvas-scripts --report ./report.json
 ```
 
-PSD/PSB 导出默认从字体资产为可编辑文字生成 Txt2 版本 13，可省略 `--generate-txt2`。要使用原来的导出方式，加 `--no-generate-txt2`。在 SDK 的 `convertDesign`、`exportDesign`、`exportPsd` 或 MCP 的 `cg_convert` 中，传入 `generateTextLayout: false` 即可关闭。关闭后文字仍可编辑。
+PSD/PSB 导出默认从字体资产为可编辑文字生成 Txt2 版本 13，可省略 `--generate-txt2`。支持横排点文字、显式换行（含空行）、左中右与 justify 对齐、常用符号、下划线、删除线、字符串行高（`'24px'`/`'1.4'`/`'120%'` 等），字体资产按 PostScript 名/字重消歧。文档未附字体二进制时，CLI 与 MCP 默认从本机已安装字体读取文件字节补齐 Txt2（CLI 可用 `--no-system-fonts` 关闭；SDK 可传 `resolveFontBytes`）。要使用原来的导出方式，加 `--no-generate-txt2`。在 SDK 的 `convertDesign`、`exportDesign`、`exportPsd` 或 MCP 的 `cg_convert` 中，传入 `generateTextLayout: false` 即可关闭。关闭后文字仍可编辑。
+
+注意 Photoshop 打开 PSD 依赖文字层自带的像素缓存显示文字：若导出时未附带文字预览（`degraded` 含 `text.raster-preview`），虽然文字 0 警告且可编辑，但首次打开需触发一次文字编辑/重排才显示文字像素；从 `.cgpkg` 转出时加 `--rasterize` 可同时为可编辑文字附带位图预览，保证打开即见字。
 
 包内缺少所需字体、文字样式不支持或排版校验失败时，整份文件自动回退到原来的文字导出方式。查看报告中 `degraded` 的 `text.generated-layout` 可了解原因。打开 PSD 的电脑仍需安装匹配字体。若 Photoshop 提示需要更新版面，可在副本上执行“文字 → 更新所有文字图层”，检查排版后另存。详见 [PSD 包的支持范围和回退说明](packages/formats/psd/README.md) 及 [Photoshop 实测与后处理脚本](后续解决方案评估.md)。
 

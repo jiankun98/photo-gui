@@ -52,6 +52,8 @@ import {
   type ExportResult
 } from '@canvas-gui/formats-shared';
 import { writeWithNativeLayout } from './text-layout.js';
+import { resolveFontAssetForStyle, resolveLineHeightPx } from './font-resolve.js';
+import type { Txt2GenerationOptions } from './generate-text-layout.js';
 import { psdDocumentDigest, readPsdNativeOrigin } from './native-origin.js';
 import { tryPatchNativeDelta } from './native-delta.js';
 import {
@@ -112,6 +114,11 @@ export interface PsdExportOptions extends ExportOptions {
    * Defaults on. Set false to force 8-bit RGB rebuild.
    */
   preserveColorMode?: boolean;
+  /**
+   * Optional fallback to load missing font binaries (e.g. installed system font files)
+   * so Txt2 can be generated even when UDD font assets lack embedded bytes.
+   */
+  resolveFontBytes?: Txt2GenerationOptions['resolveFontBytes'];
 }
 
 interface ExportCtx {
@@ -127,7 +134,7 @@ interface ExportCtx {
 }
 
 async function textFontMetrics(style: UddTextStyle | undefined, ctx: ExportCtx): Promise<ReturnType<typeof readFontMetrics>> {
-  const font = ctx.document.assets.fonts.find((item) => item.family === style?.fontFamily || item.id === style?.fontFamily);
+  const font = resolveFontAssetForStyle(style, ctx.document.assets.fonts);
   if (!font?.sha256 || !ctx.store) return undefined;
   let metrics = ctx.fontMetrics.get(font.sha256);
   if (!metrics) {
@@ -457,7 +464,7 @@ function fontReferenceOf(
 ): { name: string } | undefined {
   const family = style?.fontFamily;
   if (!family) return undefined;
-  const asset = fonts.find((font) => font.family === family || font.id === family);
+  const asset = resolveFontAssetForStyle(style, fonts);
   const postScriptName = asset?.postScriptName;
   return { name: postScriptName && postScriptName.trim() !== '' ? postScriptName : family };
 }
@@ -481,9 +488,7 @@ function textStyleFromUdd(
   if (style?.textDecoration === 'underline') result.underline = true;
   if (style?.textDecoration === 'line-through') result.strikethrough = true;
   if (style?.fontStyle === 'italic') result.fauxItalic = true;
-  const fontAsset = style?.fontFamily
-    ? fonts.find((item) => item.family === style.fontFamily || item.id === style.fontFamily)
-    : undefined;
+  const fontAsset = resolveFontAssetForStyle(style, fonts);
   if (
     typeof style?.fontWeight === 'number' &&
     style.fontWeight >= 600 &&
@@ -495,8 +500,9 @@ function textStyleFromUdd(
     // Photoshop expects integer thousandths of an em. Fractional tracking can break text edits.
     result.tracking = Math.round((style.letterSpacing / style.fontSize) * 1000);
   }
-  if (typeof style?.lineHeight === 'number' && style.lineHeight > 0) {
-    result.leading = style.lineHeight;
+  const leadingPx = resolveLineHeightPx(style?.lineHeight, style?.fontSize ?? 16);
+  if (leadingPx !== undefined) {
+    result.leading = leadingPx;
     result.autoLeading = false;
   }
   return result;
@@ -1189,7 +1195,7 @@ async function convertNodeInner(
     const style = runs[0]?.style;
     const fontSize = style?.fontSize ?? 16;
     const metrics = await textFontMetrics(style, ctx) ?? { ascent: 0.8, descent: 0.2, lineGap: 0 };
-    const specifiedLineHeight = typeof style?.lineHeight === 'number' ? style.lineHeight : undefined;
+    const specifiedLineHeight = resolveLineHeightPx(style?.lineHeight, fontSize);
     const lineHeight = specifiedLineHeight && specifiedLineHeight > 0
       ? specifiedLineHeight
       : (metrics.ascent + metrics.descent + metrics.lineGap) * fontSize;
@@ -1749,7 +1755,9 @@ export async function exportPsd(
       if (generateTextLayout) {
         if (options.preserveNativeTextLayout) throw new Error('Select either generation or preservation');
         const { writeGeneratedLayout } = await import('./generate-text-layout.js');
-        const generated = await writeGeneratedLayout(psd, psb, document, ctx.store, ctx.textLayers);
+        const generated = await writeGeneratedLayout(psd, psb, document, ctx.store, ctx.textLayers, {
+          ...(options.resolveFontBytes ? { resolveFontBytes: options.resolveFontBytes } : {})
+        });
         bytes = generated.bytes;
         for (const { name, weight, index } of generated.variableFonts) {
           degraded.push({
@@ -1769,7 +1777,9 @@ export async function exportPsd(
           // Regenerate a complete, self-consistent Txt2 from font assets so other text layers stay intact.
           try {
             const { writeGeneratedLayout } = await import('./generate-text-layout.js');
-            const generated = await writeGeneratedLayout(psd, psb, document, ctx.store, ctx.textLayers);
+            const generated = await writeGeneratedLayout(psd, psb, document, ctx.store, ctx.textLayers, {
+              ...(options.resolveFontBytes ? { resolveFontBytes: options.resolveFontBytes } : {})
+            });
             bytes = generated.bytes;
             degraded.push({
               feature: 'text.native-layout',

@@ -38,6 +38,9 @@ importers:
       '@canvas-gui/formats-convert':
         specifier: workspace:*
         version: link:../formats/convert
+      '@canvas-gui/formats-shared':
+        specifier: workspace:*
+        version: link:../formats/shared
       '@canvas-gui/widget':
         specifier: workspace:*
         version: link:../widget

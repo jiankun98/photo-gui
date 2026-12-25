@@ -29,6 +29,7 @@
   "dependencies": {
     "@canvas-gui/core": "workspace:*",
     "@canvas-gui/formats-convert": "workspace:*",
+    "@canvas-gui/formats-shared": "workspace:*",
     "@canvas-gui/widget": "workspace:*",
     "@modelcontextprotocol/sdk": "1.32.3",
     "commander": "14.0.3",

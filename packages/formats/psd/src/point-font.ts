@@ -28,7 +28,7 @@ function unicodeMap(cmap: DataView) {
   if (rank === 12) {
     const groups = table.getUint32(12);
     if (16 + groups * 12 > length) throw new Error('Invalid cmap groups');
-    return (cp: number) => {
+    const lookup = (cp: number) => {
       let lo = 0, hi = groups;
       while (lo < hi) {
         const mid = (lo + hi) >>> 1;
@@ -40,10 +40,19 @@ function unicodeMap(cmap: DataView) {
       }
       return 0;
     };
+    let hasCjk = false;
+    for (let g = 0; g < groups; g += 1) {
+      const p = 16 + g * 12;
+      const start = table.getUint32(p), end = table.getUint32(p + 4);
+      if (end < 0x4e00 || start > 0x9fff || table.getUint32(p + 8) === 0) continue;
+      hasCjk = true;
+      break;
+    }
+    return { lookup, hasCjk };
   }
   const size = table.getUint16(6);
   if (size % 2 || 16 + 4 * size > length) throw new Error('Invalid cmap segments');
-  return (cp: number) => {
+  const lookup = (cp: number) => {
     let lo = 0, hi = size / 2;
     while (lo < hi) {
       const mid = (lo + hi) >>> 1;
@@ -61,6 +70,19 @@ function unicodeMap(cmap: DataView) {
     const id = table.getUint16(address + offset + 2 * (cp - start));
     return id ? (id + delta) & 0xffff : 0;
   };
+  let hasCjk = false;
+  const segN = size / 2;
+  for (let i = 0; i < segN && !hasCjk; i += 1) {
+    const segEnd = table.getUint16(14 + 2 * i);
+    if (segEnd < 0x4e00 || segEnd === 0xffff) continue;
+    const segStart = table.getUint16(16 + size + 2 * i);
+    if (segStart > 0x9fff) continue;
+    const lo = Math.max(segStart, 0x4e00), hi = Math.min(segEnd, 0x9fff);
+    for (let cp = lo; cp <= hi && cp - lo < 256; cp += 1) {
+      if (lookup(cp)) { hasCjk = true; break; }
+    }
+  }
+  return { lookup, hasCjk };
 }
 
 export function readPointFont(bytes: Uint8Array) {
@@ -90,8 +112,7 @@ export function readPointFont(bytes: Uint8Array) {
   const advances = table('hhea').getUint16(34);
   if (units < 16 || units > 16384 || !advances || advances > glyphCount ||
     widths.byteLength < advances * 4 + (glyphCount - advances) * 2) throw new Error('Invalid font metrics');
-  const lookup = unicodeMap(table('cmap'));
-  const cjk = lookup(0x4e00) !== 0;
+  const { lookup, hasCjk: cjk } = unicodeMap(table('cmap'));
   const head = table('head');
   const os = tables.get('OS/2');
   const em = (value: number) => Math.round(value / units * 65536) / 65536;
@@ -111,19 +132,21 @@ export function readPointFont(bytes: Uint8Array) {
   const h = cjk ? outline(104) : undefined, p = cjk ? outline(112) : undefined;
   const gvar = tables.get('gvar'), gsub = tables.get('GSUB');
   const digits = new Map<number, number>();
-  // Measured baseline-to-top ratio for the Arial 7.07 control, not a
-  // general Latin ascender rule. Other Latin fonts keep their hhea ascent.
-  const arial = name === 'ArialMT' && names.version === 'Version 7.07' && units === 2048;
-  const ascent = arial ? 1757.5 / units : (cjk && typoTop) || metrics.ascent;
+  // Photoshop 2026 centers Latin lines around cap height: outer top equals inner
+  // top at (units + capHeight)/2, inner bottom at (units - capHeight)/2, and outer
+  // bottom at -head.yMin. Verified against PS-authored Txt2 for 14 Latin faces.
+  const capHeight = os && os.byteLength >= 90 ? os.getInt16(88) : 0;
+  const latinCap = !cjk && capHeight > 0 && capHeight < units;
+  const ascent = latinCap ? (units + capHeight) / (2 * units) : (cjk && typoTop) || metrics.ascent;
   const instance = (requested?: number) => {
     const weight = pointWeight(tables, glyphCount, requested);
-    // Photoshop 2026 uses the instance's h/p extrema for the inner line box.
+    // Photoshop 2026 uses the instance's h/p extrema for the CJK inner line box.
     // In the CJK variable samples the outer bottom shifts with the p descender.
     const x = weight?.x;
     const top = h && (x && gvar ? outlineY(h.data, gvar, glyphCount, h.id, x).max : h.data.getInt16(8));
     const bottom = p && (x && gvar ? outlineY(p.data, gvar, glyphCount, p.id, x).min : p.data.getInt16(4));
-    const innerAscent = top ? em(top) : typoTop || metrics.ascent;
-    const innerDescent = bottom ? em(-bottom) : typoBottom || metrics.descent;
+    const innerAscent = latinCap ? ascent : top ? em(top) : typoTop || metrics.ascent;
+    const innerDescent = latinCap ? (units - capHeight) / (2 * units) : bottom ? em(-bottom) : typoBottom || metrics.descent;
     const shift = p && bottom !== undefined ? p.data.getInt16(4) - bottom : 0;
     const descent = extent > 0 ? em(-head.getInt16(38) + shift) : metrics.descent;
     if (!(ascent > 0 && descent >= 0 && innerAscent > 0 && innerDescent >= 0)) throw new Error('Invalid line metrics');

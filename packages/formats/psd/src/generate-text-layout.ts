@@ -4,10 +4,32 @@ import type { AssetStore, UddDocument, UddTextNode } from '@canvas-gui/document'
 import { readPointFont, type PointFont } from './point-font.js';
 import { coordinates, encodePointEngine, engineVersion, paint, real, type Dictionary, type EngineFont } from './txt2-engine.js';
 import { inspectPsdTextLayout } from './text-layout.js';
+import { resolveFontAssetForStyle, resolveLineHeightPx } from './font-resolve.js';
 
 // AdobeInvisFont marker widths measured in 16.16 em units on the v13 controls.
 const spaceMarker = 13565 / 65536;
 const paragraphMarker = 30212 / 65536;
+
+// Allowed BMP glyphs that map 1-to-1 to font glyphs (no RTL/Indic/Thai shaping, no surrogates or invisible controls).
+function isComposableLine(line: string): boolean {
+  for (let i = 0; i < line.length; i += 1) {
+    const cp = line.charCodeAt(i);
+    if (cp < 0x20 || (cp >= 0x7f && cp <= 0x9f) || cp === 0xad) return false;
+    if (cp >= 0x200b && cp <= 0x200f) return false;
+    if (cp === 0x2028 || cp === 0x2029 || cp === 0xfeff) return false;
+    if ((cp >= 0x0590 && cp <= 0x08ff) || (cp >= 0x0900 && cp <= 0x0dff) ||
+        (cp >= 0x0e00 && cp <= 0x0e7f) || (cp >= 0x1000 && cp <= 0x109f)) return false;
+    if (cp >= 0xd800 && cp <= 0xdfff) return false;
+    if (cp >= 0xfb1d && cp <= 0xfdff) return false;
+    if (cp >= 0xfe70 && cp <= 0xfeff) return false;
+  }
+  return true;
+}
+
+export interface Txt2GenerationOptions {
+  /** Resolve missing font binary bytes (e.g. from locally installed fonts) when UDD assets lack them. */
+  resolveFontBytes?: (query: { family: string; postScriptName?: string; weight?: number }) => Promise<Uint8Array | undefined>;
+}
 
 // Scope: explicit lines of horizontal point text. Rotation and translation belong
 // to the TySh transform. All dimensions in the composition tree are local.
@@ -16,9 +38,11 @@ function compose(text: LayerTextData, face: PointFont, fontIndex: number, index:
   const size = style.fontSize ?? 16;
   const tracking = style.tracking ?? 0;
   const leading = style.leading ?? size * 1.2;
-  const align = ['left', 'right', 'center'].indexOf(text.paragraphStyle?.justification ?? 'left');
+  const justification = text.paragraphStyle?.justification ?? 'left';
+  const justifications = ['left', 'right', 'center', 'justify-left', 'justify-right', 'justify-center', 'justify-all'];
+  const align = justifications.indexOf(justification);
   if (align < 0 || !(size > 0 && size <= 1296) || !(leading > 0 && leading <= 5000) ||
-      !Number.isInteger(tracking) || Math.abs(tracking) > 1000 || style.underline || style.strikethrough) {
+      !Number.isInteger(tracking) || Math.abs(tracking) > 1000) {
     throw new Error('Unsupported point text style');
   }
   const color = style.fillColor ?? { r: 0, g: 0, b: 0 };
@@ -26,7 +50,8 @@ function compose(text: LayerTextData, face: PointFont, fontIndex: number, index:
   const character: Dictionary = {
     0: fontIndex, 1: real(size), 2: !!style.fauxBold, 3: !!style.fauxItalic,
     4: style.leading === undefined, 5: real(style.leading ?? 0), 8: tracking,
-    11: 0, 18: false, 53: paint(color.r, color.g, color.b), 91: fontIndex, 92: real(0)
+    11: 0, 15: style.strikethrough ? 2 : 0, 16: style.underline ? 2 : 0,
+    18: false, 53: paint(color.r, color.g, color.b), 91: fontIndex, 92: real(0)
   };
   const lines = text.text.split('\n');
   const top = -face.ascent * size;
@@ -38,9 +63,9 @@ function compose(text: LayerTextData, face: PointFont, fontIndex: number, index:
   let left = 0, right = 0, offset = 0;
   const composed = lines.map((line, row) => {
     // Each line includes one terminal CR, represented in the glyph list by space.
-    if (!line || line.length > 8192 ||
-        !/^[\u0020-\u007e\u00a0-\u00ac\u00ae-\u00ff\u2010-\u2022\u2026\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uff01-\uff60]+$/.test(line)) {
-      throw new Error('Expected nonempty Latin or Chinese lines without complex shaping');
+    // Empty lines are allowed (a paragraph of just CR); complex-shaping scripts are not.
+    if (line.length > 8192 || !isComposableLine(line)) {
+      throw new Error('Expected lines without complex-shaping scripts');
     }
     const ids: number[] = [];
     const positions = [0], markers: number[] = [], markerPositions: number[] = [];
@@ -59,8 +84,8 @@ function compose(text: LayerTextData, face: PointFont, fontIndex: number, index:
       positions.push(pen);
     }
     // Tracking affects the next origin but is excluded from the visible width.
-    const width = pen - spacing;
-    if (width <= 0) throw new Error('Non-positive text advance');
+    const width = line.length ? pen - spacing : 0;
+    if (width < 0) throw new Error('Non-positive text advance');
     ids.push(space.id);
     const end = pen + space.advance * size + spacing;
     if (end <= pen) throw new Error('Non-positive terminal advance');
@@ -68,7 +93,7 @@ function compose(text: LayerTextData, face: PointFont, fontIndex: number, index:
     markers.push(row === lines.length - 1 ? 4 : 115);
     markerPositions.push(pen, end);
     glyphLines.push(ids);
-    const x = align === 2 ? -width / 2 : align === 1 ? -width : 0;
+    const x = align === 2 || align === 5 ? -width / 2 : align === 1 || align === 4 ? -width : 0;
     left = Math.min(left, x);
     right = Math.max(right, x + width);
     const y = row * leading;
@@ -122,7 +147,8 @@ function compose(text: LayerTextData, face: PointFont, fontIndex: number, index:
 // Assign TextIndex once to the layer, its editor and its frame. Build on a copy:
 // a failure anywhere, including read-back, leaves normal export untouched.
 export async function writeGeneratedLayout(
-  psd: Psd, psb: boolean, document: UddDocument, store: AssetStore | undefined, targets: Map<Layer, UddTextNode>
+  psd: Psd, psb: boolean, document: UddDocument, store: AssetStore | undefined, targets: Map<Layer, UddTextNode>,
+  options?: Txt2GenerationOptions
 ) {
   if (!store || !targets.size || targets.size > 2048) throw new Error('Expected font assets and 1–2048 text layers');
   const fonts: EngineFont[] = [{ name: 'AdobeInvisFont', type: 0, script: 0 }];
@@ -137,25 +163,43 @@ export async function writeGeneratedLayout(
       const source = layer.text!;
       const inputStyle = node.text.runs[0]?.style;
       const family = inputStyle?.fontFamily;
-      if (source.styleRuns || node.transform?.matrix || typeof inputStyle?.lineHeight === 'string') {
-        throw new Error('Rich text, affine matrices and unresolved line heights are unsupported');
+      if (source.styleRuns || node.transform?.matrix) {
+        throw new Error('Rich text style runs and affine matrices are unsupported');
       }
-      const matches = document.assets.fonts.filter(f => f.id === family || f.family === family);
-      const asset = matches[0];
-      if (!family || matches.length !== 1 || !asset?.sha256) throw new Error('Missing or ambiguous font asset');
-      let font = faces.get(asset.sha256);
+      const asset = resolveFontAssetForStyle(inputStyle, document.assets.fonts);
+      let bytes: Uint8Array | undefined;
+      let fromDocumentAsset = false;
+      if (asset?.sha256 && store) {
+        const found = await store.get(asset.sha256);
+        if (found && sha256OfBytes(found.bytes) === asset.sha256) {
+          bytes = found.bytes;
+          fromDocumentAsset = true;
+        }
+      }
+      if (!bytes && options?.resolveFontBytes && family) {
+        bytes = await options.resolveFontBytes({
+          family,
+          ...(asset?.postScriptName ? { postScriptName: asset.postScriptName } : {}),
+          ...((inputStyle?.fontWeight ?? asset?.weight) !== undefined ? { weight: inputStyle?.fontWeight ?? asset?.weight } : {})
+        });
+      }
+      if (!bytes) throw new Error('Missing font asset or system font file for ' + family);
+      const faceKey = fromDocumentAsset && asset?.sha256 ? asset.sha256 : 'external:' + sha256OfBytes(bytes);
+      let font = faces.get(faceKey);
       if (!font) {
-        const bytes = (await store.get(asset.sha256))?.bytes;
-        if (!bytes || sha256OfBytes(bytes) !== asset.sha256) throw new Error('Missing or changed font bytes');
         const parsed = readPointFont(bytes);
         if (fonts.some(f => f.name === parsed.name)) throw new Error('Ambiguous PostScript name ' + parsed.name);
         if (parsed.version && parsed.version.length > 1024) throw new Error('Excessive font version length');
         font = parsed;
-        faces.set(asset.sha256, font);
+        faces.set(faceKey, font);
       }
       const { name, version, type, script } = font;
-      if (asset.postScriptName && asset.postScriptName !== name) throw new Error('Font PostScript name mismatch');
-      const face = font.instance(inputStyle?.fontWeight ?? asset.weight);
+      // Only trust asset postScriptName against document-supplied font bytes; when bytes came
+      // from an external/system font file, that font's own name table is authoritative.
+      if (fromDocumentAsset && asset?.postScriptName && asset.postScriptName !== name) {
+        throw new Error('Font PostScript name mismatch');
+      }
+      const face = font.instance(inputStyle?.fontWeight ?? asset?.weight);
       const weight = face.weight;
       let fontIndex = fonts.findIndex(f => f.name === name && f.weight === weight);
       if (fontIndex < 0) {

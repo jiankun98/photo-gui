@@ -74,6 +74,8 @@ export interface ExportDesignOptions extends ExportOptions {
   preserveOriginal?: boolean;
   /** PSD only: preserve original bit depth and color mode on rebuild (default true). */
   preserveColorMode?: boolean;
+  /** PSD only: resolve missing font binaries (e.g. from system fonts) for Txt2 generation. */
+  resolveFontBytes?: (query: { family: string; postScriptName?: string; weight?: number }) => Promise<Uint8Array | undefined>;
   to: DesignFormat;
   renderPreview?: PackagePreviewRenderer;
 }
@@ -85,6 +87,8 @@ export interface ConvertOptions {
   preserveOriginal?: boolean;
   /** PSD only: preserve original bit depth and color mode on rebuild (default true). */
   preserveColorMode?: boolean;
+  /** PSD only: resolve missing font binaries (e.g. from system fonts) for Txt2 generation. */
+  resolveFontBytes?: (query: { family: string; postScriptName?: string; weight?: number }) => Promise<Uint8Array | undefined>;
   from?: DesignFormat;
   to: DesignFormat;
   fileName?: string;
@@ -312,6 +316,7 @@ export async function convertDesign(bytes: Uint8Array, options: ConvertOptions):
     ...(options.to === 'psd' ? { generateTextLayout: options.rasterizeText ? false : options.generateTextLayout } : {}),
     ...(options.to === 'psd' && options.preserveOriginal !== undefined ? { preserveOriginal: options.preserveOriginal } : {}),
     ...(options.to === 'psd' && options.preserveColorMode !== undefined ? { preserveColorMode: options.preserveColorMode } : {}),
+    ...(options.to === 'psd' && options.resolveFontBytes ? { resolveFontBytes: options.resolveFontBytes } : {}),
     ...(compositePng ? { compositePng } : {}),
     ...(options.renderPreview ? { renderPreview: options.renderPreview } : {}),
     ...(options.pageId ? { pageId: options.pageId } : {}),

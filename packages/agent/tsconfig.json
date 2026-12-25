@@ -8,6 +8,7 @@
   "references": [
     { "path": "../core" },
     { "path": "../formats/convert" },
+    { "path": "../formats/shared" },
     { "path": "../widget" }
   ]
 }

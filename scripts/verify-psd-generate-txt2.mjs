@@ -27,10 +27,9 @@ function u32(...values) {
 
 // SFNT test tables with deliberately different glyph IDs in two faces. Format 4
 // uses both idDelta and idRangeOffset, with the last hmtx advance shared.
-function font(name, format, extra = {}) {
+function font(name, format, extra = {}, codes = [32, 40, 41, 65, 92, 0x4e2d]) {
   const names = Buffer.from(name, 'utf16le').swap16();
   const version = Buffer.from('Version 1.23', 'utf16le').swap16();
-  const codes = [32, 40, 41, 65, 92, 0x4e2d];
   const n = codes.length + 1;
   const map = format === 4 ? Buffer.concat([
     u16(4, 16 + n * 8 + 2, 0, 2 * n, 8, 2, 2 * n - 8),
@@ -141,12 +140,39 @@ const conflict = await write(document, { preserveNativeTextLayout: true, generat
 assert.ok(conflict.degraded.some(d => d.feature === 'text.generated-layout'));
 assert.equal(read(conflict.bytes).engineData, undefined);
 
+// Previously unsupported but now composed cleanly into Txt2: underline, strikethrough,
+// empty/trailing lines, justify alignment and CSS string line heights.
+for (const [stylePatch, textValue] of [
+  [{ textDecoration: 'underline' }, 'A中'],
+  [{ textDecoration: 'line-through' }, 'A中'],
+  [{ textAlign: 'justify' }, 'A中'],
+  [{ lineHeight: '1.4' }, 'A\n\n中'],
+  [{ lineHeight: '120%' }, 'A中\n']
+]) {
+  const doc = structuredClone(document);
+  const node = doc.pages[0].children[0].children[0];
+  Object.assign(node.text.runs[0].style, stylePatch);
+  node.text.runs[0].text = textValue;
+  const result = await write(doc);
+  assert.ok(!result.degraded.some(d => d.feature === 'text.generated-layout'), JSON.stringify(result.degraded));
+  const p = read(result.bytes);
+  assert.ok(p.engineData);
+  inspectPsdTextLayout(p);
+}
+const underDoc = structuredClone(document);
+underDoc.pages[0].children[0].children[0].text.runs[0].style.textDecoration = 'underline';
+const underRaw = parseEngineData(Buffer.from(read((await write(underDoc)).bytes).engineData, 'base64'), { totalMemoryLimit: 1e7, log: assert.fail });
+assert.equal(underRaw[1][1][0][0][6][0][0][0][0][6][16], 2);
+const strikeDoc = structuredClone(document);
+strikeDoc.pages[0].children[0].children[0].text.runs[0].style.textDecoration = 'line-through';
+const strikeRaw = parseEngineData(Buffer.from(read((await write(strikeDoc)).bytes).engineData, 'base64'), { totalMemoryLimit: 1e7, log: assert.fail });
+assert.equal(strikeRaw[1][1][0][0][6][0][0][0][0][6][15], 2);
+
 for (const edit of [
   (last, doc) => delete doc.assets.fonts[1].sha256,
   (last, doc) => doc.assets.fonts[1].postScriptName = 'Other',
   last => last.text.runs[0].text = 'B',
   last => last.text.runs[0].text = 'A\u0301',
-  last => last.text.runs[0].text = 'A\n\nA',
   last => last.text.runs[0].style.letterSpacing = 200,
   last => last.text.runs.push({ text: 'A', style: { fontSize: 32 } })
 ]) {
@@ -310,4 +336,60 @@ try {
   process.exitCode = previousExitCode;
   await rm(dir, { recursive: true, force: true });
 }
-console.log('Txt2 v13, gvar metrics, locl digits, PSD/PSB, CLI defaults, opt-out and atomic fallback passed');
+
+// Font asset disambiguation and line-height parsing helpers
+{
+  const { resolveFontAssetForStyle, resolveLineHeightPx } = await import('../packages/formats/psd/dist/font-resolve.js');
+  const fonts = [
+    { id: 'f400', family: 'Family A', postScriptName: 'FamA-Regular', weight: 400, style: 'normal' },
+    { id: 'f700', family: 'Family A', postScriptName: 'FamA-Bold', weight: 700, style: 'normal' },
+    { id: 'i400', family: 'Family A', postScriptName: 'FamA-Italic', weight: 400, style: 'italic' }
+  ];
+  assert.equal(resolveFontAssetForStyle({ fontFamily: 'Family A', fontWeight: 700 }, fonts)?.postScriptName, 'FamA-Bold');
+  assert.equal(resolveFontAssetForStyle({ fontFamily: 'FamA-Bold' }, fonts)?.id, 'f700');
+  assert.equal(resolveFontAssetForStyle({ fontFamily: 'family a', fontWeight: 400, fontStyle: 'italic' }, fonts)?.id, 'i400');
+  assert.equal(resolveLineHeightPx('140%', 20), 28);
+  assert.equal(resolveLineHeightPx('1.3', 20), 26);
+  assert.equal(resolveLineHeightPx('24px', 20), 24);
+  assert.equal(resolveLineHeightPx('1.5em', 20), 30);
+  assert.equal(resolveLineHeightPx('normal', 20), undefined);
+  assert.equal(resolveLineHeightPx('-1.2', 20), undefined);
+}
+
+// Latin cap-height line box rule and subset CJK detection (missing U+4E00)
+{
+  const { readPointFont } = await import('../packages/formats/psd/dist/point-font.js');
+  const makeOs2 = (typoA, typoD, capH) => {
+    const b = Buffer.alloc(96);
+    b.writeUInt16BE(4, 0); b.writeInt16BE(typoA, 68); b.writeInt16BE(typoD, 70); b.writeInt16BE(capH, 88);
+    return b;
+  };
+  const latin = readPointFont(font('CapLatin', 4, { 'OS/2': makeOs2(800, -200, 700) }, [32, 40, 41, 65, 92]));
+  assert.equal(latin.script, 0);
+  const lf = latin.instance(400);
+  assert.equal(lf.ascent, (1000 + 700) / 2000);
+  assert.equal(lf.innerAscent, (1000 + 700) / 2000);
+  assert.equal(lf.innerDescent, (1000 - 700) / 2000);
+  // Subset font maps U+4E2D but not U+4E00 -> still CJK (script 3, typo ascent)
+  const subCjk = readPointFont(font('SubsetCJK', 4, { 'OS/2': makeOs2(880, -120, 740) }));
+  assert.equal(subCjk.script, 3);
+  assert.equal(subCjk.instance(400).ascent, Math.round(0.88 * 65536) / 65536);
+}
+
+// System font resolver with explicit directories reads files from disk only
+{
+  const { createSystemFontResolver } = await import('../packages/agent/dist/cli/system-fonts.js');
+  const fontDir = await mkdtemp(join(tmpdir(), 'cg-sysfonts-'));
+  try {
+    const sample = font('SysFontBold', 4);
+    await writeFile(join(fontDir, 'sys-bold.ttf'), sample);
+    const resolve = createSystemFontResolver({ directories: [fontDir] });
+    assert.deepEqual(await resolve({ family: 'SysFontBold' }), new Uint8Array(sample));
+    assert.deepEqual(await resolve({ family: 'Anything', postScriptName: 'SysFontBold' }), new Uint8Array(sample));
+    assert.equal(await resolve({ family: 'NonexistentFontXYZ123' }), undefined);
+  } finally {
+    await rm(fontDir, { recursive: true, force: true });
+  }
+}
+
+console.log('Txt2 v13, gvar metrics, locl digits, PSD/PSB, CLI defaults, opt-out, atomic fallback, font resolution and line metrics passed');
