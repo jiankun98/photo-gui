@@ -26,6 +26,16 @@ console.log(exported.data.bytes, exported.data.degraded);
 - 显式传入 `generateTextLayout` 或 `preserveNativeTextLayout` 时仍走原有文字排版流程。要强制重建未修改文件，传 `preserveOriginal: false`。
 - 导入时保存的内容指纹会随 UDD 一起持久化，JSON 序列化后仍可识别未修改文件。升级前导入的旧文档没有指纹，仍按原方式重建。
 
+## 部分修改时的原生差分保留（实验）
+
+导入的 PSD v1 8 位 RGB 文档在**图层结构不变、只修改非文字层**时，重建导出会尝试做原生差分补丁：
+
+- 未修改层的原始图层记录和通道数据（包括 UDD 不表达的栅格蒙版、剪贴标记、部分图层效果等）逐字节保留；
+- 原始图像资源、全局蒙版/文档附加块和合成图保持原字节；
+- 只替换发生变化的图层记录和通道；结果带 `nativeDelta: { preservedLayers, rewrittenLayers }`。
+
+当前限制：只支持 PSD v1（不含 PSB）8 位 RGB、同一图层顺序与结构、且变动层不是文字层；文字变化、增删/重排图层或结构不匹配时自动回退完整重建。合成图字节按要求保留，因此像素变化后的外部缩略图可能滞后，Photoshop 打开时会按图层重新合成。离线验证运行 `node scripts/verify-psd-native-delta.mjs`。
+
 ## 通用文本样式：渐变、描边、阴影与旋转
 
 PSD 与 CGPKG/Scene 之间往返支持以下可直接用于案例图的通用文字样式：

@@ -53,6 +53,7 @@ import {
 } from '@canvas-gui/formats-shared';
 import { writeWithNativeLayout } from './text-layout.js';
 import { psdDocumentDigest, readPsdNativeOrigin } from './native-origin.js';
+import { tryPatchNativeDelta } from './native-delta.js';
 
 export const PSD_EXPORTER_ID = '@canvas-gui/formats-psd';
 export const PSD_EXPORTER_VERSION = '0.1.0';
@@ -1700,13 +1701,38 @@ export async function exportPsd(
     ], warnings);
   }
 
+  let nativeDelta: { preservedLayers: number; rewrittenLayers: number } | undefined;
+  if (!psb && document.source.format === 'psd') {
+    const origin = readPsdNativeOrigin(document);
+    if (origin) {
+      try {
+        const patched = await tryPatchNativeDelta({
+          document,
+          origin,
+          store: options.assets,
+          rebuiltBytes: bytes
+        });
+        if (patched) {
+          bytes = patched.bytes;
+          nativeDelta = {
+            preservedLayers: patched.preservedLayers,
+            rewrittenLayers: patched.rewrittenLayers
+          };
+        }
+      } catch {
+        // Delta patching is opportunistic; fall back to the complete rebuild on any mismatch.
+      }
+    }
+  }
+
   return okResult<ExportResult>(
     {
       bytes,
       fileName,
       mime: psb ? 'image/vnd.adobe.photoshop' : MIME,
       warnings,
-      degraded: degraded
+      degraded: degraded,
+      ...(nativeDelta ? { nativeDelta } : {})
     },
     warnings
   );

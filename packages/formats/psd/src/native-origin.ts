@@ -7,7 +7,7 @@
  */
 
 import { sha256OfText } from '@canvas-gui/core/schema';
-import type { UddDocument } from '@canvas-gui/document';
+import type { UddDocument, UddNode } from '@canvas-gui/document';
 
 const ORIGIN_KEY = 'nativeOrigin';
 
@@ -26,9 +26,36 @@ export interface PsdNativeOrigin {
   };
   /** Digest of the UDD fields that affect PSD export, excluding the origin itself and `revision`. */
   documentDigest: string;
+  /** Ordered raw layer refs and per-layer shallow digests used for native delta patching. */
+  layerOrder?: string[];
+  layerDigests?: Record<string, string>;
 }
 
-type OriginInput = Omit<PsdNativeOrigin, 'documentDigest'>;
+type OriginInput = Omit<PsdNativeOrigin, 'documentDigest' | 'layerOrder' | 'layerDigests'>;
+
+const LAYER_REF = /^layers\/(?:\d+\/children\/)*\d+$/;
+
+export function collectPsdLayerState(document: UddDocument): {
+  order: string[];
+  digests: Record<string, string>;
+  nodes: Record<string, UddNode>;
+} {
+  const order: string[] = [];
+  const digests: Record<string, string> = {};
+  const nodes: Record<string, UddNode> = {};
+  const visit = (node: UddNode): void => {
+    const ref = node.source?.format === 'psd' ? node.source.rawRef : undefined;
+    if (ref && LAYER_REF.test(ref)) {
+      order.push(ref);
+      nodes[ref] = node;
+      const { children: _children, ...shallow } = node;
+      digests[ref] = sha256OfText(JSON.stringify(canonicalize(shallow)));
+    }
+    for (const child of node.children ?? []) visit(child);
+  };
+  for (const page of document.pages) for (const child of page.children) visit(child);
+  return { order, digests, nodes };
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -73,9 +100,12 @@ export function psdDocumentDigest(document: UddDocument): string {
 
 /** Attach the native-origin record to a freshly imported UDD document. */
 export function setPsdNativeOrigin(document: UddDocument, input: OriginInput): PsdNativeOrigin {
+  const layerState = collectPsdLayerState(document);
   const origin: PsdNativeOrigin = {
     ...input,
-    documentDigest: psdDocumentDigest(document)
+    documentDigest: psdDocumentDigest(document),
+    layerOrder: layerState.order,
+    layerDigests: layerState.digests
   };
   const extensions: Record<string, unknown> = isRecord(document.extensions)
     ? { ...document.extensions }
@@ -98,8 +128,16 @@ export function readPsdNativeOrigin(document: UddDocument): PsdNativeOrigin | un
     (origin.byteLength as number) <= 0 ||
     typeof origin.psb !== 'boolean' ||
     typeof origin.documentDigest !== 'string' ||
+    !Array.isArray(origin.layerOrder) ||
+    typeof origin.layerDigests !== 'object' ||
+    origin.layerDigests === null ||
+    isRecord(origin.layerOrder) ||
     !isRecord(origin.header)
   ) {
+    return undefined;
+  }
+  if (!origin.layerOrder.every((item) => typeof item === 'string') ||
+      !Object.values(origin.layerDigests).every((item) => typeof item === 'string')) {
     return undefined;
   }
   const header = origin.header;

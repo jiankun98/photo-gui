@@ -90,6 +90,8 @@ export interface ExportResult {
   degraded: UddDegradationRecord[];
   /** True when the exporter returned the original source bytes without rebuilding. */
   preservedOriginal?: boolean;
+  /** Set when a rebuilt PSD reused native raw layer records for unchanged layers. */
+  nativeDelta?: { preservedLayers: number; rewrittenLayers: number };
 }
 
 export interface FormatImporter {
