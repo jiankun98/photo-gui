@@ -26,15 +26,30 @@ console.log(exported.data.bytes, exported.data.degraded);
 - 显式传入 `generateTextLayout` 或 `preserveNativeTextLayout` 时仍走原有文字排版流程。要强制重建未修改文件，传 `preserveOriginal: false`。
 - 导入时保存的内容指纹会随 UDD 一起持久化，JSON 序列化后仍可识别未修改文件。升级前导入的旧文档没有指纹，仍按原方式重建。
 
-## 部分修改时的原生差分保留（实验）
+## 部分修改时的原生差分保留
 
-导入的 PSD v1 8 位 RGB 文档在**图层结构不变、只修改非文字层**时，重建导出会尝试做原生差分补丁：
+导入的 **PSD v1 8 位 RGB** 文档在画布尺寸不变时，重建导出会尝试做原生差分补丁（不再要求图层结构或文字完全不变）：
 
-- 未修改层的原始图层记录和通道数据（包括 UDD 不表达的栅格蒙版、剪贴标记、部分图层效果等）逐字节保留；
-- 原始图像资源、全局蒙版/文档附加块和合成图保持原字节；
-- 只替换发生变化的图层记录和通道；结果带 `nativeDelta: { preservedLayers, rewrittenLayers }`。
+- **未修改层**（以原始 `source.rawRef` 唯一匹配且 UDD 浅层字段摘要不变为准）的原始图层记录和通道数据（包括 UDD 不表达的栅格蒙版、剪贴标记、外发光等图层效果）逐字节保留。图层新增、删除、重排或跨组移动不影响其他未修改层的保留；
+- **修改/新增层**使用重建后的图层记录与通道。`LyId` 会与保留层自动去重（包括克隆节点残留相同 `rawRef` 的情况）；
+- **文字层与 Txt2**：未改文字层在输出含重建 `Txt2` 时保留原记录与像素预览并复用重建的 `TySh` 以匹配 `TextIndex`；输出不含 `Txt2` 时连原始 `TySh` 也逐字节保留。全局 `Txt2` 取自重建结果（通过回读一致性校验）；重建无法生成 `Txt2`（例如无字体二进制）时**移除陈旧 `Txt2`** 而不是留下错误索引；
+- 原始文件头、图像资源、色彩模式数据、全局蒙版/附加块和原始合成图字节保持原样。合成图字节保留意味着外部缩略图可能滞后；已用 Photoshop 2026 验证其打开后按图层实际渲染，渲染结果与原生修改参考图一致；
+- 补丁写回前会用 `readPsd` 回读并校验 `inspectPsdTextLayout`，不匹配时自动回退完整重建。结果带 `nativeDelta: { preservedLayers, rewrittenLayers }`。
 
-当前限制：只支持 PSD v1（不含 PSB）8 位 RGB、同一图层顺序与结构、且变动层不是文字层；文字变化、增删/重排图层或结构不匹配时自动回退完整重建。合成图字节按要求保留，因此像素变化后的外部缩略图可能滞后，Photoshop 打开时会按图层重新合成。离线验证运行 `node scripts/verify-psd-native-delta.mjs`；今日全部优化汇总到单张手工空白示例可运行 `node scripts/make-today-sample.mjs`（输出 `artifacts/psd-today/`）。
+**文字警告注意（Photoshop 2026 实测）**：PS 2026 在文档缺少 `Txt2` 时会对所有可编辑文字层给出 `textWarningLevel`/`oldText` 标记（图层仍可编辑，字符串不丢）。若提供字体资产（例如 `assets` 中有对应字体文件），原生 `Txt2` 不能整份复用时导出器会自动改用 `writeGeneratedLayout` 重新生成覆盖全部文字层的 Txt2（报告中记录 `text.native-layout` / `regenerate-txt2`），此时文字修改/重排差分件在 PS 首开与另存重开均为 0 警告。无字体字节时未改文字层虽已逐字节保留原生排版块，但仍受 PS 的全局无 Txt2 警告策略影响，可在 PS 中执行“文字 → 更新所有文字图层”。
+
+离线验证运行 `node scripts/verify-psd-native-delta.mjs` 和 `node scripts/verify-psd-p0.mjs`；汇总示例可运行 `node scripts/make-today-sample.mjs`（输出 `artifacts/psd-today/`）。本机 Photoshop COM 实机检查（首开 + 另存重开警告、位深/色彩模式、渲染 PNG）可运行 `pwsh -File scripts/verify-psd-p0-live.ps1 -Paths <导出文件列表> -OutDir <报告目录>`。
+
+## 重建路径保留位深、色彩模式与图像资源
+
+对来自原生 PSD/PSB、画布尺寸未变且未指定页/画板筛选的重建导出（非直通），默认保留原始文档级格式信息：
+
+- `bitsPerChannel` 与 `colorMode`：支持分层写入的组合为 RGB 8/16/32 位、灰度 8/16/32 位、CMYK 8/16 位。其他组合（如位图 Bitmap、索引色 Indexed 等不支持图层的模式）回退 8 位 RGB 并在 `degraded` 中记录 `colorMode.<mode>.<bits>` / `rgb8-rebuild`。
+- **图像资源**：原始 `imageResources`（含分辨率 DPI、ICC 色彩配置文件字节等）随重建写回；非空原始色彩模式数据段（如 32 位 `hdrt`、CMYK 自定义数据）原字节写回。
+- **合成图**：未显式传入 `compositePng` 时，按导出图层自底向上合成 RGBA 合并预览（支持 `normal`、`multiply`、`screen`、`darken`、`lighten`、`overlay` 混合与组不透明度），替代旧版默认的全透明空合成图。
+- 报告字段 `preservedFormat: { bitsPerChannel, colorMode }` 会出现在 `exportPsd`、`convertDesign`、CLI `--report` 和 MCP `cg_convert` 输出中。传 `preserveColorMode: false`（CLI `--no-preserve-color-mode`、MCP `preserveColorMode: false`）可强制 8 位 RGB 重建。
+
+限制：完整重建的图层像素来自 UDD 的 8 位 RGBA 预览/图像资产，因此 16/32 位导出仅文件头与文档格式保留原位深，被重建层的有效位精度不恢复（`pixel.bit-depth` / `rgba8-source-rebuild` 降级记录；原生差分不适用于 16 位 `Lr16` 结构）。CMYK 重建的像素从 RGBA 转换且未按 ICC 校色（`colorMode.cmyk` / `rgba-to-cmyk` 记录），但色彩模式、位深和原始 ICC 资源字节保持。另外，ag-psd 直接写出的 PSB 文件在 Photoshop 2026 中可能无法打开；PSB 原样直通不受影响。
 
 ## 通用文本样式：渐变、描边、阴影与旋转
 

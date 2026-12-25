@@ -776,12 +776,13 @@ export function createMcpServer(): McpServer {
         to: z.enum(['psd', 'sketch', 'figma']),
         from: z.enum(['psd', 'sketch', 'figma']).optional(),
         generateTextLayout: z.boolean().optional().describe('Generate PSD Txt2 for editable text (default true)'),
+        preserveColorMode: z.boolean().optional().describe('Preserve original PSD bit depth and color mode on rebuild (default true)'),
         report: z.string().optional(),
         pageId: z.string().optional(),
         frameId: z.string().optional()
       }
     },
-    async ({ input, output, to, from, report, pageId, frameId, generateTextLayout }) => {
+    async ({ input, output, to, from, report, pageId, frameId, generateTextLayout, preserveColorMode }) => {
       try {
         const inputPath = path.resolve(input);
         const outputPath = path.resolve(output);
@@ -789,6 +790,7 @@ export function createMcpServer(): McpServer {
         const result = await convertDesign(bytes, {
           to,
           generateTextLayout,
+          ...(preserveColorMode !== undefined ? { preserveColorMode } : {}),
           ...(from ? { from } : {}),
           fileName: path.basename(inputPath),
           outputFileName: path.basename(outputPath),
@@ -809,6 +811,8 @@ export function createMcpServer(): McpServer {
           bytes: result.data.bytes.byteLength,
           sha256: sha256OfBytes(result.data.bytes),
           ...(result.data.preservedOriginal ? { preservedOriginal: true } : {}),
+          ...(result.data.nativeDelta ? { nativeDelta: result.data.nativeDelta } : {}),
+          ...(result.data.preservedFormat ? { preservedFormat: result.data.preservedFormat } : {}),
           warnings: result.data.warnings,
           unsupported: result.data.unsupported,
           degraded: result.data.degraded

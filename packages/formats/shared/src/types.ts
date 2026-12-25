@@ -92,6 +92,8 @@ export interface ExportResult {
   preservedOriginal?: boolean;
   /** Set when a rebuilt PSD reused native raw layer records for unchanged layers. */
   nativeDelta?: { preservedLayers: number; rewrittenLayers: number };
+  /** Original bit depth and color mode preserved on a rebuilt PSD export. */
+  preservedFormat?: { bitsPerChannel: number; colorMode: number };
 }
 
 export interface FormatImporter {

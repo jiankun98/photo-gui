@@ -72,6 +72,8 @@ export interface ExportDesignOptions extends ExportOptions {
   generateTextLayout?: boolean;
   /** PSD/PSB only: return unchanged original bytes (default true); false forces a rebuild. */
   preserveOriginal?: boolean;
+  /** PSD only: preserve original bit depth and color mode on rebuild (default true). */
+  preserveColorMode?: boolean;
   to: DesignFormat;
   renderPreview?: PackagePreviewRenderer;
 }
@@ -81,6 +83,8 @@ export interface ConvertOptions {
   generateTextLayout?: boolean;
   /** PSD/PSB only: return unchanged original bytes (default true); false forces a rebuild. */
   preserveOriginal?: boolean;
+  /** PSD only: preserve original bit depth and color mode on rebuild (default true). */
+  preserveColorMode?: boolean;
   from?: DesignFormat;
   to: DesignFormat;
   fileName?: string;
@@ -110,6 +114,10 @@ export interface ConvertResult {
   degraded: UddDegradationRecord[];
   /** True when the output bytes are the untouched source file. */
   preservedOriginal?: boolean;
+  /** Set when a rebuilt PSD reused native raw layer records for unchanged layers. */
+  nativeDelta?: { preservedLayers: number; rewrittenLayers: number };
+  /** Original bit depth and color mode preserved on a rebuilt PSD export. */
+  preservedFormat?: { bitsPerChannel: number; colorMode: number };
 }
 
 function defaultExtension(format: DesignFormat): string {
@@ -303,6 +311,7 @@ export async function convertDesign(bytes: Uint8Array, options: ConvertOptions):
     assets: data.assets,
     ...(options.to === 'psd' ? { generateTextLayout: options.rasterizeText ? false : options.generateTextLayout } : {}),
     ...(options.to === 'psd' && options.preserveOriginal !== undefined ? { preserveOriginal: options.preserveOriginal } : {}),
+    ...(options.to === 'psd' && options.preserveColorMode !== undefined ? { preserveColorMode: options.preserveColorMode } : {}),
     ...(compositePng ? { compositePng } : {}),
     ...(options.renderPreview ? { renderPreview: options.renderPreview } : {}),
     ...(options.pageId ? { pageId: options.pageId } : {}),
@@ -345,7 +354,9 @@ export async function convertDesign(bytes: Uint8Array, options: ConvertOptions):
       warnings,
       unsupported: data.unsupported,
       degraded,
-      ...(output.preservedOriginal ? { preservedOriginal: true } : {})
+      ...(output.preservedOriginal ? { preservedOriginal: true } : {}),
+      ...(output.nativeDelta ? { nativeDelta: output.nativeDelta } : {}),
+      ...(output.preservedFormat ? { preservedFormat: output.preservedFormat } : {})
     },
     warnings
   );

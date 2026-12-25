@@ -146,9 +146,11 @@ async function main() {
   assert.ok(patchedEditable);
   assert.ok(Math.abs(patchedEditable.opacity - 0.35) < 0.01);
 
-  // Fail safe: structural change falls back to the normal full rebuild.
+  // Structural changes (add/remove/reorder non-text layers) also preserve untouched raw records via native delta.
   const added = structuredClone(document);
   const frame = added.pages[0].children[0];
+  const origOrderNames = frame.children.map((n) => n.name);
+  frame.children.reverse();
   frame.children.push({
     id: 'new-layer',
     name: 'New',
@@ -160,9 +162,25 @@ async function main() {
     shape: { type: 'rectangle' },
     fills: [{ type: 'solid', color: '#ff0000' }]
   });
-  const fallback = await exportPsd(added, {
+  const structDelta = await exportPsd(added, {
     assets,
     fileName: 'blank-delta-added.psd',
+    generateTextLayout: false
+  });
+  assert.ok(structDelta.ok, JSON.stringify(structDelta.errors));
+  assert.ok(structDelta.data.nativeDelta, 'expected native delta for add/reorder');
+  assert.ok(structDelta.data.nativeDelta.preservedLayers >= 2);
+  assert.ok(structDelta.data.nativeDelta.rewrittenLayers >= 1);
+  const structParsed = readPsd(structDelta.data.bytes, { skipLayerImageData: true, skipCompositeImageData: true, skipThumbnail: true, skipLinkedFilesData: true });
+  assert.deepEqual(structParsed.children.map((l) => l.name), [...origOrderNames].reverse().concat('New'));
+
+  // Fail safe: canvas size change or compositePng override returns to full rebuild without delta.
+  const resized = structuredClone(document);
+  resized.pages[0].frame.width = 64;
+  resized.pages[0].children[0].frame.width = 64;
+  const fallback = await exportPsd(resized, {
+    assets,
+    fileName: 'blank-delta-resized.psd',
     generateTextLayout: false
   });
   assert.ok(fallback.ok, JSON.stringify(fallback.errors));
@@ -174,7 +192,7 @@ async function main() {
     await fs.writeFile(path.join(demoDir, 'blank-demo.psd'), source);
     await fs.writeFile(path.join(demoDir, 'blank-demo-edited.psd'), exported.data.bytes);
   }
-  console.log('PSD native delta patch checks passed (blank handcrafted fixture)');
+  console.log('PSD native delta patch checks passed (pixel + add/remove/reorder + safe fallbacks)');
 }
 
 await main();

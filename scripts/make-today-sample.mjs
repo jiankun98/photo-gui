@@ -151,14 +151,25 @@ let rasterizePreview;
 let previewScene;
 const previewFiles = new Map();
 const previewFonts = [];
-const CHROMIUM = 'C:/Program Files/Google/Chrome/Application/chrome.exe';
+const CHROMIUM_CANDIDATES = [
+  process.env.CG_CHROMIUM_EXECUTABLE,
+  'C:/Program Files/Google/Chrome/Application/chrome.exe',
+  'C:/Program Files (x86)/Google/Chrome/Application/chrome.exe',
+  'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
+  'C:/Program Files/Microsoft/Edge/Application/msedge.exe'
+].filter(Boolean);
+let CHROMIUM = CHROMIUM_CANDIDATES[0];
 const SYSTEM_FONTS = {
   'arial-bold': { file: 'C:/Windows/Fonts/arialbd.ttf', postScriptName: 'Arial-BoldMT', family: 'Arial', weight: 700 },
   'arial-regular': { file: 'C:/Windows/Fonts/arial.ttf', postScriptName: 'ArialMT', family: 'Arial', weight: 400 }
 };
 
 async function initPreviewRenderer(canvasWidth, canvasHeight) {
-  await fs.access(CHROMIUM);
+  let found = false;
+  for (const candidate of CHROMIUM_CANDIDATES) {
+    try { await fs.access(candidate); CHROMIUM = candidate; found = true; break; } catch { /* try next */ }
+  }
+  if (!found) throw new Error('No Chromium/Chrome/Edge executable found; set CG_CHROMIUM_EXECUTABLE');
   for (const [id, font] of Object.entries(SYSTEM_FONTS)) {
     const relative = `fonts/${id}.ttf`;
     previewFiles.set(relative, new Uint8Array(await fs.readFile(font.file)));
@@ -457,7 +468,12 @@ async function main() {
   assert.deepEqual(patchedRaw.header, originalRaw.header);
   assert.deepEqual(patchedRaw.colorModeData, originalRaw.colorModeData);
   assert.deepEqual(patchedRaw.imageResources, originalRaw.imageResources);
-  assert.deepEqual(patchedRaw.tailAfterLayerInfo, originalRaw.tailAfterLayerInfo);
+  // Explicit generateTextLayout:false omits rebuilt Txt2, so global Txt2 is dropped rather than left stale.
+  if (originalRaw.tailBlocks.some((b) => b.block.key === 'Txt2')) {
+    assert.ok(!patchedRaw.tailBlocks.some((b) => b.block.key === 'Txt2'));
+  } else {
+    assert.deepEqual(patchedRaw.tailAfterLayerInfo, originalRaw.tailAfterLayerInfo);
+  }
   assert.deepEqual(patchedRaw.composite, originalRaw.composite);
   const editedRecord = originalRaw.refToRecord.get(editable.source.rawRef);
   assert.ok(editedRecord !== undefined);

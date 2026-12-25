@@ -54,6 +54,12 @@ import {
 import { writeWithNativeLayout } from './text-layout.js';
 import { psdDocumentDigest, readPsdNativeOrigin } from './native-origin.js';
 import { tryPatchNativeDelta } from './native-delta.js';
+import {
+  composeLayersRgba,
+  readOriginalRebuildMeta,
+  replaceColorModeDataSection,
+  supportsLayeredModeBits
+} from './native-rebuild.js';
 
 export const PSD_EXPORTER_ID = '@canvas-gui/formats-psd';
 export const PSD_EXPORTER_VERSION = '0.1.0';
@@ -101,10 +107,16 @@ export interface PsdExportOptions extends ExportOptions {
    * Defaults on. Set false to force a rebuilt export.
    */
   preserveOriginal?: boolean;
+  /**
+   * Preserve original PSD bit depth and color mode on full rebuild when supported.
+   * Defaults on. Set false to force 8-bit RGB rebuild.
+   */
+  preserveColorMode?: boolean;
 }
 
 interface ExportCtx {
   textLayers?: Map<Layer, UddTextNode>;
+  layerOriginRefs: Map<Layer, string | undefined>;
   document: UddDocument;
   store: AssetStore | undefined;
   errors: CgErrorShape[];
@@ -1013,6 +1025,21 @@ async function convertNode(
   originY: number,
   depth = 0
 ): Promise<Layer | undefined> {
+  const converted = await convertNodeInner(ctx, node, originX, originY, depth);
+  if (converted) {
+    const rawRef = node.source?.format === 'psd' ? node.source.rawRef : undefined;
+    ctx.layerOriginRefs.set(converted, rawRef);
+  }
+  return converted;
+}
+
+async function convertNodeInner(
+  ctx: ExportCtx,
+  node: UddNode,
+  originX: number,
+  originY: number,
+  depth = 0
+): Promise<Layer | undefined> {
   if (depth > 32) return undefined;
   const frame: UddFrame = {
     x: node.frame.x - originX,
@@ -1589,6 +1616,7 @@ export async function exportPsd(
   const useNativeLayout = !generateTextLayout && (options.preserveNativeTextLayout === true || preferNativeByDefault);
   const ctx: ExportCtx = {
     textLayers: generateTextLayout || useNativeLayout ? new Map() : undefined,
+    layerOriginRefs: new Map(),
     document,
     store: options.assets,
     errors,
@@ -1648,15 +1676,60 @@ export async function exportPsd(
   }
   if (errors.length > 0) return failResult<ExportResult>(errors, warnings);
 
+  const origin = document.source.format === 'psd' ? readPsdNativeOrigin(document) : undefined;
+  const canUseOriginMeta = Boolean(
+    origin &&
+      options.preserveColorMode !== false &&
+      !options.pageId &&
+      !options.frameId &&
+      origin.header.width === width &&
+      origin.header.height === height
+  );
+  const originalMeta = canUseOriginMeta && origin && options.assets
+    ? await options.assets.get(document.source.originalRef).then((asset) =>
+        asset && sha256OfBytes(asset.bytes) === origin.sourceSha256
+          ? readOriginalRebuildMeta(asset.bytes)
+          : undefined
+      )
+    : undefined;
+  const keepModeBits = Boolean(originalMeta && supportsLayeredModeBits(originalMeta.colorMode, originalMeta.bitsPerChannel));
+  const isDefaultRgb8 = originalMeta && originalMeta.colorMode === 3 && originalMeta.bitsPerChannel === 8;
+
   const psd: Psd = {
     width,
     height,
     channels: 4,
-    bitsPerChannel: 8,
-    colorMode: 3,
+    bitsPerChannel: keepModeBits ? originalMeta!.bitsPerChannel : 8,
+    colorMode: keepModeBits ? originalMeta!.colorMode : 3,
     // Photoshop displays the last written layer on top. UDD already uses paint order.
     children: layers
   };
+  if (originalMeta?.imageResources) {
+    psd.imageResources = { ...originalMeta.imageResources };
+  }
+  if (originalMeta && !keepModeBits) {
+    degraded.push({
+      feature: `colorMode.${originalMeta.colorMode}.${originalMeta.bitsPerChannel}`,
+      strategy: 'rgb8-rebuild',
+      message: `Original color mode ${originalMeta.colorMode} / ${originalMeta.bitsPerChannel}-bit cannot be written with layered PSD export; rebuilt as 8-bit RGB`
+    });
+  } else if (keepModeBits && !isDefaultRgb8) {
+    if ((originalMeta!.bitsPerChannel ?? 8) !== 8) {
+      degraded.push({
+        feature: 'pixel.bit-depth',
+        strategy: 'rgba8-source-rebuild',
+        message: `Full rebuild encodes UDD layers from 8-bit RGBA sources into ${originalMeta!.bitsPerChannel}-bit channels; header bit depth is preserved but changed layers do not retain native ${originalMeta!.bitsPerChannel}-bit precision.`
+      });
+    }
+    if (originalMeta!.colorMode === 4) {
+      degraded.push({
+        feature: 'colorMode.cmyk',
+        strategy: 'rgba-to-cmyk',
+        message: 'CMYK color mode and bit depth preserved; layer pixels are converted from RGBA without ICC profile proofing.'
+      });
+    }
+  }
+
   if (options.compositePng) {
     const composite = decodePngRgba(options.compositePng);
     if (composite?.width === width && composite.height === height) {
@@ -1665,6 +1738,11 @@ export async function exportPsd(
       warnings.push(formatError(STAGE, 'PSD_EXPORT_COMPOSITE_INVALID', 'Composite PNG is invalid or does not match the selected canvas'));
     }
   }
+  if (!psd.imageData) {
+    // Compose a real merged preview from the rebuilt layers instead of writing a blank canvas.
+    psd.imageData = { width, height, data: composeLayersRgba(layers, width, height) };
+  }
+
   let bytes: Uint8Array | undefined;
   if (ctx.textLayers?.size) {
     try {
@@ -1683,7 +1761,37 @@ export async function exportPsd(
       } else {
         if (!useNativeLayout) throw new Error('Document Txt2 was disabled');
         if (originX || originY) throw new Error('Canvas origin changed');
-        bytes = await writeWithNativeLayout(psd, psb, document, ctx.store, ctx.textLayers);
+        try {
+          bytes = await writeWithNativeLayout(psd, psb, document, ctx.store, ctx.textLayers);
+        } catch (nativeError) {
+          if (!preferNativeByDefault || options.preserveNativeTextLayout === true) throw nativeError;
+          // Native Txt2 cannot be reused as a whole (e.g. one text layer edited or order changed).
+          // Regenerate a complete, self-consistent Txt2 from font assets so other text layers stay intact.
+          try {
+            const { writeGeneratedLayout } = await import('./generate-text-layout.js');
+            const generated = await writeGeneratedLayout(psd, psb, document, ctx.store, ctx.textLayers);
+            bytes = generated.bytes;
+            degraded.push({
+              feature: 'text.native-layout',
+              strategy: 'regenerate-txt2',
+              message: 'Rebuilt Txt2 from font assets because native Txt2 could not be reused: ' +
+                (nativeError instanceof Error ? nativeError.message : String(nativeError))
+            });
+            for (const { name, weight, index } of generated.variableFonts) {
+              degraded.push({
+                feature: 'text.variable-font', strategy: 'experimental-weight-axis',
+                path: 'Txt2/FontSet/' + index,
+                message: name + ' wght=' + weight + ' encoded in Txt2.'
+              });
+            }
+          } catch (regenError) {
+            throw new Error(
+              `${nativeError instanceof Error ? nativeError.message : String(nativeError)}; regeneration failed: ${
+                regenError instanceof Error ? regenError.message : String(regenError)
+              }`
+            );
+          }
+        }
       }
     } catch (error) {
       degraded.push({
@@ -1702,27 +1810,51 @@ export async function exportPsd(
   }
 
   let nativeDelta: { preservedLayers: number; rewrittenLayers: number } | undefined;
-  if (!psb && document.source.format === 'psd') {
-    const origin = readPsdNativeOrigin(document);
-    if (origin) {
-      try {
-        const patched = await tryPatchNativeDelta({
-          document,
-          origin,
-          store: options.assets,
-          rebuiltBytes: bytes
-        });
-        if (patched) {
-          bytes = patched.bytes;
-          nativeDelta = {
-            preservedLayers: patched.preservedLayers,
-            rewrittenLayers: patched.rewrittenLayers
-          };
-        }
-      } catch {
-        // Delta patching is opportunistic; fall back to the complete rebuild on any mismatch.
+  let preservedFormat: { bitsPerChannel: number; colorMode: number } | undefined;
+  if (
+    !psb &&
+    origin &&
+    !options.compositePng &&
+    !options.pageId &&
+    !options.frameId &&
+    psd.bitsPerChannel === 8 &&
+    psd.colorMode === 3
+  ) {
+    const rebuiltOriginRefs = new Map<string, string | undefined>();
+    const collectOrigin = (layerList: Layer[], prefix: string): void => {
+      layerList.forEach((layer, index) => {
+        const ref = `${prefix}/${index}`;
+        rebuiltOriginRefs.set(ref, ctx.layerOriginRefs.get(layer));
+        if (layer.children) collectOrigin(layer.children, `${ref}/children`);
+      });
+    };
+    collectOrigin(layers, 'layers');
+    try {
+      const patched = await tryPatchNativeDelta({
+        document,
+        origin,
+        store: options.assets,
+        rebuiltBytes: bytes,
+        rebuiltOriginRefs
+      });
+      if (patched) {
+        bytes = patched.bytes;
+        nativeDelta = {
+          preservedLayers: patched.preservedLayers,
+          rewrittenLayers: patched.rewrittenLayers
+        };
+        preservedFormat = { bitsPerChannel: 8, colorMode: 3 };
       }
+    } catch {
+      // Delta patching is opportunistic; fall back to the complete rebuild on any mismatch.
     }
+  }
+
+  if (!nativeDelta && keepModeBits && originalMeta) {
+    if (originalMeta.colorModeDataLength > 0) {
+      bytes = replaceColorModeDataSection(bytes, originalMeta.colorModeDataSection);
+    }
+    preservedFormat = { bitsPerChannel: originalMeta.bitsPerChannel, colorMode: originalMeta.colorMode };
   }
 
   return okResult<ExportResult>(
@@ -1732,7 +1864,8 @@ export async function exportPsd(
       mime: psb ? 'image/vnd.adobe.photoshop' : MIME,
       warnings,
       degraded: degraded,
-      ...(nativeDelta ? { nativeDelta } : {})
+      ...(nativeDelta ? { nativeDelta } : {}),
+      ...(preservedFormat ? { preservedFormat } : {})
     },
     warnings
   );

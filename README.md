@@ -60,6 +60,8 @@ PSD/PSB 导出默认从字体资产为可编辑文字生成 Txt2 版本 13，可
 
 导入的 PSD/PSB 若内容未修改并导出为同类型文件，默认直接返回原始字节，报告中带 `preservedOriginal: true`，蒙版、剪贴、效果、调整层、图像资源和原始位深/色彩模式均保持不变。显式文字排版选项、页/画板筛选、`compositePng` 或 `preserveOriginal: false` 会触发重建。
 
+导入的 PSD v1 8 位 RGB 在修改部分图层（含文字编辑、图层增删/重排）时默认走原生差分：未改层的原始记录、通道（含蒙版/剪贴/效果）与图像资源逐字节保留，报告带 `nativeDelta`。重建路径（如 16/32 位、CMYK、灰度或强制重建）默认保留原始位深与色彩模式（支持分层写入的组合）、图像资源（含分辨率与 ICC 配置）和非空色彩模式数据，并合成非空合并预览；报告带 `preservedFormat`，可用 `--no-preserve-color-mode` 或 `preserveColorMode: false` 关闭。详见 [PSD 包说明](packages/formats/psd/README.md)。
+
 文字转换现支持案例图常用的通用样式：纯色、线性渐变填充、描边、多个阴影（`text-shadow` / `drop-shadow`）和旋转；PSD 与 CGPKG 双向映射这些样式。其他无法结构化的文字样式在 `--rasterize` 模式下按节点自动栅格化为图片图层，保持可编辑的文字与其他文字分离。
 
 ## 浏览器工作台

@@ -1,21 +1,39 @@
 /**
- * Byte-preserving patch of an imported PSD v1 when only some non-text layers changed.
+ * Byte-preserving native delta patch for an imported PSD v1 (8-bit RGB).
  *
- * Strategy: keep the original file header, color mode data, image resources,
- * global-mask/additional-info tail and composite image bytes. Keep the raw layer
- * record and channel blobs for every unchanged layer, and splice in freshly
- * serialized records only for changed layers. Any structural or unsupported
- * change falls back to the normal full rebuild.
+ * Final layer order/structure follows the rebuilt export. For every rebuilt layer
+ * slot that maps 1:1 to an unchanged UDD node (by original rawRef + shallow digest),
+ * we splice the original raw record bytes and original channel blobs back in.
+ * Preserved text layers additionally receive the rebuilt `TySh` block so their
+ * `TextIndex` matches the rebuilt document `Txt2`; the global `Txt2` block is taken
+ * from the rebuilt export (removed entirely when the rebuilt export has none).
+ * Global header, color mode data, image resources, global mask section and the
+ * original composite bytes are kept verbatim. Any mismatch falls back to rebuild.
  */
 
+import { readPsd, type Layer, type Psd } from 'ag-psd';
 import { sha256OfBytes } from '@canvas-gui/core/schema';
 import type { AssetStore, UddDocument } from '@canvas-gui/document';
+import { inspectPsdTextLayout } from './text-layout.js';
 import { collectPsdLayerState, type PsdNativeOrigin } from './native-origin.js';
+
+interface InfoBlock {
+  key: string;
+  start: number; // absolute offset of signature
+  end: number; // absolute offset of next block start (includes trailing pad bytes)
+  dataStart: number;
+  dataLength: number;
+  value?: number; // first uint32 of data for lsct/LyId
+}
 
 interface RawLayerRecord {
   recordBytes: Uint8Array;
   channels: Uint8Array[];
   sectionType?: number;
+  lyId?: number;
+  extraLenOffsetInRecord: number;
+  extraPrefix: Uint8Array; // mask section + blending ranges + padded pascal name
+  blocks: { block: InfoBlock; raw: Uint8Array }[];
 }
 
 export interface ParsedRawPsd {
@@ -25,6 +43,8 @@ export interface ParsedRawPsd {
   countValue: number;
   records: RawLayerRecord[];
   tailAfterLayerInfo: Uint8Array;
+  tailPrefix: Uint8Array; // global layer mask section before global info blocks
+  tailBlocks: { block: InfoBlock; raw: Uint8Array }[];
   composite: Uint8Array;
   refsInOrder: string[];
   refToRecord: Map<string, number>;
@@ -57,6 +77,149 @@ function u32(value: number): Uint8Array {
   return out;
 }
 
+function isBlockStart(bytes: Uint8Array, view: DataView, offset: number, limit: number): boolean {
+  if (offset === limit) return true;
+  if (offset < 0 || offset >= limit) return false;
+  // Allow 1-3 trailing zero alignment bytes at the very end of the region.
+  if (limit - offset <= 3) {
+    let zeros = true;
+    for (let i = offset; i < limit; i += 1) if (bytes[i] !== 0) { zeros = false; break; }
+    if (zeros) return true;
+  }
+  if (offset + 12 > limit) return false;
+  const sig = tag(bytes, offset);
+  if (sig !== '8BIM' && sig !== '8B64') return false;
+  const headerSize = sig === '8B64' ? 16 : 12;
+  for (let i = 0; i < 4; i += 1) {
+    const c = bytes[offset + 4 + i]!;
+    if (c < 32 || c > 126) return false;
+  }
+  const len = view.getUint32(offset + headerSize - 4, false);
+  return offset + headerSize + len <= limit;
+}
+
+function parseInfoBlocks(
+  bytes: Uint8Array,
+  view: DataView,
+  start: number,
+  end: number
+): { block: InfoBlock; raw: Uint8Array }[] | undefined {
+  const out: { block: InfoBlock; raw: Uint8Array }[] = [];
+  let pos = start;
+  let guard = 0;
+  while (pos < end) {
+    if (++guard > 100000) return undefined;
+    if (pos + 12 > end) {
+      // Allow trailing zero padding at the end of the region.
+      for (let i = pos; i < end; i += 1) if (bytes[i] !== 0) return undefined;
+      break;
+    }
+    const sig = tag(bytes, pos);
+    if (sig !== '8BIM' && sig !== '8B64') {
+      // Trailing zeros only.
+      let allZero = true;
+      for (let i = pos; i < end; i += 1) if (bytes[i] !== 0) { allZero = false; break; }
+      if (allZero) break;
+      return undefined;
+    }
+    const headerSize = sig === '8B64' ? 16 : 12;
+    const len = view.getUint32(pos + headerSize - 4, false);
+    if (pos + headerSize + len > end) return undefined;
+    const exact = pos + headerSize + len;
+    const candidates = [...new Set([align(exact, 4), exact, align(exact, 2)])];
+    const next = candidates.find((candidate) => isBlockStart(bytes, view, candidate, end));
+    if (next === undefined) return undefined;
+    const dataStart = pos + headerSize;
+    out.push({
+      block: {
+        key: tag(bytes, pos + 4),
+        start: pos,
+        end: next,
+        dataStart,
+        dataLength: len,
+        value: len >= 4 ? view.getUint32(dataStart, false) : undefined
+      },
+      raw: bytes.slice(pos, next)
+    });
+    pos = next;
+  }
+  return out;
+}
+
+function parseRecordExtra(
+  bytes: Uint8Array,
+  view: DataView,
+  extraStart: number,
+  extraEnd: number
+): { sectionType?: number; lyId?: number; extraPrefix: Uint8Array; blocks: { block: InfoBlock; raw: Uint8Array }[] } | undefined {
+  if (extraStart + 8 > extraEnd) return undefined;
+  const maskLength = view.getUint32(extraStart, false);
+  const blendCandidates = [extraStart + 4 + maskLength, extraStart + 4 + align(maskLength, 4)];
+  for (const blendStart of [...new Set(blendCandidates)]) {
+    if (blendStart + 4 > extraEnd) continue;
+    const blendLength = view.getUint32(blendStart, false);
+    const nameStart = blendStart + 4 + blendLength;
+    if (nameStart + 1 > extraEnd) continue;
+    const nameLength = bytes[nameStart]!;
+    const blocksStart = nameStart + align(nameLength + 1, 4);
+    if (blocksStart > extraEnd) continue;
+    const blocks = parseInfoBlocks(bytes, view, blocksStart, extraEnd);
+    if (!blocks) continue;
+    const lsct = blocks.find((b) => b.block.key === 'lsct' || b.block.key === 'lsdk')?.block;
+    const lyId = blocks.find((b) => b.block.key === 'LyId')?.block?.value;
+    return {
+      ...(lsct?.value !== undefined ? { sectionType: lsct.value } : {}),
+      ...(lyId !== undefined ? { lyId } : {}),
+      extraPrefix: bytes.slice(extraStart, blocksStart),
+      blocks
+    };
+  }
+  return undefined;
+}
+
+function rebuildRecordBytes(
+  record: RawLayerRecord,
+  update: {
+    replaceBlockRaw?: { key: string; raw: Uint8Array };
+    upsertDataBlock?: { key: string; data: Uint8Array };
+  }
+): Uint8Array {
+  const parts: Uint8Array[] = [record.extraPrefix];
+  let replaced = false;
+  let upserted = false;
+  for (const { block, raw } of record.blocks) {
+    if (update.replaceBlockRaw && block.key === update.replaceBlockRaw.key) {
+      parts.push(update.replaceBlockRaw.raw);
+      replaced = true;
+      continue;
+    }
+    if (update.upsertDataBlock && block.key === update.upsertDataBlock.key) {
+      parts.push(makeDataBlock(update.upsertDataBlock.key, update.upsertDataBlock.data));
+      upserted = true;
+      continue;
+    }
+    parts.push(raw);
+  }
+  if (update.replaceBlockRaw && !replaced) parts.push(update.replaceBlockRaw.raw);
+  if (update.upsertDataBlock && !upserted) {
+    parts.push(makeDataBlock(update.upsertDataBlock.key, update.upsertDataBlock.data));
+  }
+  const body = concat(parts);
+  const padded = new Uint8Array(align(body.byteLength, 4));
+  padded.set(body);
+  return concat([
+    record.recordBytes.slice(0, record.extraLenOffsetInRecord),
+    u32(padded.byteLength),
+    padded
+  ]);
+}
+
+function makeDataBlock(key: string, data: Uint8Array): Uint8Array {
+  const padded = new Uint8Array(align(data.byteLength, 4));
+  padded.set(data);
+  return concat([new TextEncoder().encode(`8BIM${key}`), u32(data.byteLength), padded]);
+}
+
 function parseRawPsd(bytes: Uint8Array): ParsedRawPsd | undefined {
   if (bytes.byteLength < 26 || tag(bytes, 0) !== '8BPS') return undefined;
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -76,6 +239,7 @@ function parseRawPsd(bytes: Uint8Array): ParsedRawPsd | undefined {
   const colorModeData = bytes.slice(p, p + 4 + colorLength);
   p += 4 + colorLength;
 
+  if (p + 4 > bytes.byteLength) return undefined;
   const resourceLength = uval32(p);
   if (p + 4 + resourceLength > bytes.byteLength) return undefined;
   const imageResources = bytes.slice(p, p + 4 + resourceLength);
@@ -115,15 +279,22 @@ function parseRawPsd(bytes: Uint8Array): ParsedRawPsd | undefined {
     }
     if (cursor + 12 > layerInfoEnd) return undefined;
     cursor += 12; // blend signature/key + opacity/clipping/flags/filler
+    const extraLenOffsetInRecord = cursor - start;
     const extraLength = uval32(cursor);
     cursor += 4;
     const extraStart = cursor;
     const extraEnd = extraStart + extraLength;
     if (extraEnd > layerInfoEnd) return undefined;
+    const extra = parseRecordExtra(bytes, view, extraStart, extraEnd);
+    if (!extra) return undefined;
     records.push({
       recordBytes: bytes.slice(start, extraEnd),
       channels: [],
-      sectionType: findSectionType(bytes, extraStart, extraEnd)
+      sectionType: extra.sectionType,
+      lyId: extra.lyId,
+      extraLenOffsetInRecord,
+      extraPrefix: extra.extraPrefix,
+      blocks: extra.blocks
     });
     channelLengths.push(lengths);
     cursor = extraEnd;
@@ -137,6 +308,28 @@ function parseRawPsd(bytes: Uint8Array): ParsedRawPsd | undefined {
   }
 
   const tailAfterLayerInfo = bytes.slice(layerInfoEnd, layerMaskEnd);
+  if (tailAfterLayerInfo.byteLength < 4) return undefined;
+  const tailMaskLength = new DataView(
+    tailAfterLayerInfo.buffer,
+    tailAfterLayerInfo.byteOffset,
+    tailAfterLayerInfo.byteLength
+  ).getUint32(0, false);
+  const tailBlocksStart = 4 + tailMaskLength;
+  if (tailBlocksStart > tailAfterLayerInfo.byteLength) return undefined;
+  const tailBlocksParsed = parseInfoBlocks(
+    tailAfterLayerInfo,
+    new DataView(tailAfterLayerInfo.buffer, tailAfterLayerInfo.byteOffset, tailAfterLayerInfo.byteLength),
+    tailBlocksStart,
+    tailAfterLayerInfo.byteLength
+  );
+  if (!tailBlocksParsed) return undefined;
+  // Rebase block offsets to be relative to tailAfterLayerInfo.
+  const tailBlocks = tailBlocksParsed.map(({ block, raw }) => ({
+    raw,
+    block: { ...block }
+  }));
+  // For slice replacements on tail we use indices into tailBlocks order instead of absolute offsets.
+  const tailPrefix = tailAfterLayerInfo.slice(0, tailBlocksStart);
   const composite = bytes.slice(layerMaskEnd);
 
   const root = { recordIndex: -1, children: [] as { recordIndex: number; children: unknown[] }[] };
@@ -168,6 +361,9 @@ function parseRawPsd(bytes: Uint8Array): ParsedRawPsd | undefined {
     });
   };
   walk(root.children as { recordIndex: number; children: unknown[] }[], 'layers');
+  // Ensure every non-divider record got a ref; otherwise structural mapping is ambiguous.
+  if (refsInOrder.length !== records.filter((r) => (r.sectionType ?? 0) !== 3).length) return undefined;
+
   return {
     header,
     colorModeData,
@@ -175,6 +371,8 @@ function parseRawPsd(bytes: Uint8Array): ParsedRawPsd | undefined {
     countValue,
     records,
     tailAfterLayerInfo,
+    tailPrefix,
+    tailBlocks,
     composite,
     refsInOrder,
     refToRecord,
@@ -182,21 +380,42 @@ function parseRawPsd(bytes: Uint8Array): ParsedRawPsd | undefined {
   };
 }
 
-function findSectionType(bytes: Uint8Array, start: number, end: number): number | undefined {
-  // Layer record extra begins with mask data + blending ranges + pascal name;
-  // scanning for the lsct/lsdk additional-info signature avoids duplicating
-  // their padding rules here.
-  for (let offset = start; offset + 16 <= end; offset += 1) {
-    if (bytes[offset] !== 0x38 || bytes[offset + 1] !== 0x42 || bytes[offset + 2] !== 0x49 || bytes[offset + 3] !== 0x4d) continue;
-    const key = tag(bytes, offset + 4);
-    if (key === 'lsct' || key === 'lsdk') {
-      const dataLength = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(offset + 8, false);
-      if (dataLength >= 4 && offset + 12 + 4 <= end) {
-        return new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(offset + 12, false);
-      }
+function rebuildTail(
+  original: ParsedRawPsd,
+  rebuilt: ParsedRawPsd,
+  txt2Override?: Uint8Array | null
+): Uint8Array | undefined {
+  const rebuiltTxt2 = txt2Override !== undefined
+    ? (txt2Override ? { raw: txt2Override } : undefined)
+    : rebuilt.tailBlocks.find((b) => b.block.key === 'Txt2');
+  const parts: Uint8Array[] = [original.tailPrefix];
+  let sawOriginalTxt2 = false;
+  for (const { block, raw } of original.tailBlocks) {
+    if (block.key === 'Txt2') {
+      sawOriginalTxt2 = true;
+      if (rebuiltTxt2) parts.push(rebuiltTxt2.raw);
+      continue;
     }
+    parts.push(raw);
   }
-  return undefined;
+  if (!sawOriginalTxt2 && rebuiltTxt2) parts.push(rebuiltTxt2.raw);
+  const body = concat(parts);
+  const padded = new Uint8Array(align(body.byteLength, 4));
+  padded.set(body);
+  return padded;
+}
+
+function isGroupSection(sectionType: number | undefined): boolean {
+  return sectionType === 1 || sectionType === 2;
+}
+
+function countTextLayers(layers: Layer[] | undefined): number {
+  let total = 0;
+  for (const layer of layers ?? []) {
+    if (layer.text) total += 1;
+    total += countTextLayers(layer.children);
+  }
+  return total;
 }
 
 export interface NativeDeltaResult {
@@ -210,84 +429,210 @@ export async function tryPatchNativeDelta(params: {
   origin: PsdNativeOrigin;
   store: AssetStore | undefined;
   rebuiltBytes: Uint8Array;
+  /**
+   * Maps each rebuilt layer's positional tree path (`layers/0`, `layers/2/children/1`,
+   * matching `ParsedRawPsd.recordToRef`) to the original UDD `source.rawRef` of the
+   * node that produced it, or undefined for newly created/synthetic layers.
+   */
+  rebuiltOriginRefs: Map<string, string | undefined>;
 }): Promise<NativeDeltaResult | undefined> {
-  const { document, origin, store, rebuiltBytes } = params;
-  if (!store || origin.psb) return undefined;
-  const current = collectPsdLayerState(document);
-  const originOrder = origin.layerOrder;
-  const originDigests = origin.layerDigests;
-  if (!originOrder || !originDigests || originOrder.length === 0) return undefined;
-  if (current.order.length !== originOrder.length ||
-      current.order.some((ref, index) => ref !== originOrder[index])) {
+  const { document, origin, store, rebuiltBytes, rebuiltOriginRefs } = params;
+  const bail = (reason: string): undefined => {
+    if (typeof process !== 'undefined' && process.env?.PSD_DELTA_DEBUG) {
+      console.error('[native-delta] fallback:', reason);
+    }
     return undefined;
+  };
+  if (!store || origin.psb) return bail('requires non-PSB PSD with asset store');
+  const originDigests = origin.layerDigests;
+  if (!origin.layerOrder || !originDigests || origin.layerOrder.length === 0) return bail('missing origin layer digests');
+  if (origin.header.bitsPerChannel !== 8 || origin.header.colorMode !== 3 || origin.header.version !== 1) {
+    return bail('origin is not 8-bit RGB PSD v1');
   }
-  const changed = new Set<string>();
-  for (const ref of current.order) {
-    if (originDigests[ref] === undefined || current.digests[ref] !== originDigests[ref]) changed.add(ref);
-  }
-  if (changed.size === 0) return undefined;
-  for (const ref of changed) {
-    const node = current.nodes[ref];
-    // Text records are tied to document Txt2/TySh indices; leave them to the
-    // full rebuild path until per-layer text records are handled.
-    if (!node || node.kind === 'text') return undefined;
-  }
+
   const stored = await store.get(document.source.originalRef);
   if (!stored || stored.bytes.byteLength !== origin.byteLength ||
       sha256OfBytes(stored.bytes) !== origin.sourceSha256) {
-    return undefined;
+    return bail('source blob missing or altered');
   }
   const original = parseRawPsd(stored.bytes);
   const rebuilt = parseRawPsd(rebuiltBytes);
-  if (!original || !rebuilt) return undefined;
-  if (original.refsInOrder.length !== rebuilt.refsInOrder.length ||
-      original.refsInOrder.some((ref, index) => ref !== rebuilt.refsInOrder[index])) {
-    return undefined;
+  if (!original || !rebuilt) return bail('raw PSD parse failed');
+  for (let i = 14; i < 22; i += 1) {
+    if (original.header[i] !== rebuilt.header[i]) return bail('canvas size changed');
+  }
+
+  const current = collectPsdLayerState(document);
+  const currentRefCounts = new Map<string, number>();
+  for (const ref of current.order) currentRefCounts.set(ref, (currentRefCounts.get(ref) ?? 0) + 1);
+  const rebuiltRefCounts = new Map<string, number>();
+  for (const ref of rebuiltOriginRefs.values()) {
+    if (ref !== undefined) rebuiltRefCounts.set(ref, (rebuiltRefCounts.get(ref) ?? 0) + 1);
   }
 
   const selectedRecords: Uint8Array[] = [];
   const selectedChannels: Uint8Array[][] = [];
+  const rebuiltTySh = (record: RawLayerRecord): Uint8Array | undefined =>
+    record.blocks.find((b) => b.block.key === 'TySh')?.raw;
+
   let preservedLayers = 0;
   let rewrittenLayers = 0;
-  for (let i = 0; i < original.records.length; i += 1) {
-    const ref = original.recordToRef[i];
-    if (ref && changed.has(ref)) {
-      const newIndex = rebuilt.refToRecord.get(ref);
-      if (newIndex === undefined) return undefined;
-      const replacement = rebuilt.records[newIndex]!;
-      selectedRecords.push(replacement.recordBytes);
-      selectedChannels.push(replacement.channels);
-      rewrittenLayers += 1;
+  const slotMeta: Array<{
+    selectedIndex: number;
+    preserved: boolean;
+    origRecord?: RawLayerRecord;
+    rebuiltRecord: RawLayerRecord;
+    candRef?: string;
+    rebuiltRef?: string;
+  } | null> = [];
+  const preservedLyIds = new Set<number>();
+  const allOriginalLyIds = new Set<number>();
+  for (const rec of original.records) if (rec.lyId !== undefined) allOriginalLyIds.add(rec.lyId);
+  const rewrittenSelections: { selectedIndex: number; rebuiltRecord: RawLayerRecord }[] = [];
+
+  for (let ri = 0; ri < rebuilt.records.length; ri += 1) {
+    const rebuiltRecord = rebuilt.records[ri]!;
+    if ((rebuiltRecord.sectionType ?? 0) === 3) {
+      // Structural group divider: always take rebuilt's to match rebuilt nesting.
+      selectedRecords.push(rebuiltRecord.recordBytes);
+      selectedChannels.push(rebuiltRecord.channels);
+      slotMeta.push(null);
+      if (rebuiltRecord.lyId !== undefined) {
+        rewrittenSelections.push({ selectedIndex: selectedRecords.length - 1, rebuiltRecord });
+      }
+      continue;
+    }
+    const rebuiltRef = rebuilt.recordToRef[ri];
+    const candRef = rebuiltRef !== undefined ? rebuiltOriginRefs.get(rebuiltRef) : undefined;
+    const origIndex = candRef !== undefined ? original.refToRecord.get(candRef) : undefined;
+    const origRecord = origIndex !== undefined ? original.records[origIndex] : undefined;
+    const isUnchangedNode =
+      candRef !== undefined &&
+      origRecord !== undefined &&
+      originDigests[candRef] !== undefined &&
+      current.digests[candRef] === originDigests[candRef] &&
+      currentRefCounts.get(candRef) === 1 &&
+      rebuiltRefCounts.get(candRef) === 1;
+
+    if (
+      isUnchangedNode &&
+      origRecord &&
+      (origRecord.sectionType ?? 0) !== 3 &&
+      isGroupSection(origRecord.sectionType) === isGroupSection(rebuiltRecord.sectionType)
+    ) {
+      const rebuiltHasTxt2 = rebuilt.tailBlocks.some((b) => b.block.key === 'Txt2');
+      const rebuiltTyShBlock = rebuiltHasTxt2 ? rebuiltTySh(rebuiltRecord) : undefined;
+      // Without document Txt2 in output, original TySh (and its TextIndex) can stay verbatim.
+      const recordBytes = rebuiltTyShBlock
+        ? rebuildRecordBytes(origRecord, { replaceBlockRaw: { key: 'TySh', raw: rebuiltTyShBlock } })
+        : origRecord.recordBytes;
+      selectedRecords.push(recordBytes);
+      selectedChannels.push(origRecord.channels);
+      slotMeta.push({ selectedIndex: selectedRecords.length - 1, preserved: true, origRecord, rebuiltRecord, ...(candRef !== undefined ? { candRef } : {}), ...(rebuiltRef !== undefined ? { rebuiltRef } : {}) });
+      if (origRecord.lyId !== undefined) preservedLyIds.add(origRecord.lyId);
+      preservedLayers += 1;
     } else {
-      const source = original.records[i]!;
-      selectedRecords.push(source.recordBytes);
-      selectedChannels.push(source.channels);
-      if (ref) preservedLayers += 1;
+      selectedRecords.push(rebuiltRecord.recordBytes);
+      selectedChannels.push(rebuiltRecord.channels);
+      slotMeta.push({ selectedIndex: selectedRecords.length - 1, preserved: false, rebuiltRecord, ...(candRef !== undefined ? { candRef } : {}), ...(rebuiltRef !== undefined ? { rebuiltRef } : {}) });
+      rewrittenSelections.push({ selectedIndex: selectedRecords.length - 1, rebuiltRecord });
+      rewrittenLayers += 1;
     }
   }
 
-  const count = new Uint8Array(2);
-  new DataView(count.buffer).setInt16(0, original.countValue, false);
-  const payloadChunks: Uint8Array[] = [count, ...selectedRecords];
-  for (const channels of selectedChannels) payloadChunks.push(...channels);
-  const payload = concat(payloadChunks);
-  const paddedLength = align(payload.byteLength, 4);
-  const paddedPayload = new Uint8Array(paddedLength);
-  paddedPayload.set(payload);
-  const layerInfoBlock = concat([u32(paddedLength), paddedPayload]);
-  const outerPayload = concat([layerInfoBlock, original.tailAfterLayerInfo]);
-  const outerPadded = outerPayload.byteLength % 4 === 0
-    ? outerPayload
-    : concat([outerPayload, new Uint8Array(4 - (outerPayload.byteLength % 4))]);
-  const bytes = concat([
-    original.header,
-    original.colorModeData,
-    original.imageResources,
-    u32(outerPadded.byteLength),
-    outerPadded,
-    original.composite
-  ]);
-  return { bytes, preservedLayers, rewrittenLayers };
+  if (preservedLayers === 0 || rewrittenLayers === 0) {
+    return bail('nothing to merge (no unchanged+changed mix)');
+  }
+
+  // Ensure rewritten layers do not collide on LyId with preserved original layers.
+  const usedLyIds = new Set(preservedLyIds);
+  let nextLyId = Math.max(0, ...allOriginalLyIds) + 1;
+  for (const { selectedIndex, rebuiltRecord } of rewrittenSelections) {
+    if (rebuiltRecord.lyId !== undefined && !usedLyIds.has(rebuiltRecord.lyId)) {
+      usedLyIds.add(rebuiltRecord.lyId);
+      continue;
+    }
+    while (usedLyIds.has(nextLyId)) nextLyId += 1;
+    const idBytes = new Uint8Array(4);
+    new DataView(idBytes.buffer).setUint32(0, nextLyId, false);
+    selectedRecords[selectedIndex] = rebuildRecordBytes(rebuiltRecord, {
+      upsertDataBlock: { key: 'LyId', data: idBytes }
+    });
+    usedLyIds.add(nextLyId);
+    nextLyId += 1;
+  }
+
+  const assemble = (records: Uint8Array[], tail: Uint8Array): Uint8Array => {
+    const countSign = original.countValue < 0 ? -1 : 1;
+    const count = new Uint8Array(2);
+    new DataView(count.buffer).setInt16(0, countSign * records.length, false);
+    const payloadChunks: Uint8Array[] = [count, ...records];
+    for (const channels of selectedChannels) payloadChunks.push(...channels);
+    const payload = concat(payloadChunks);
+    const paddedLength = align(payload.byteLength, 4);
+    const paddedPayload = new Uint8Array(paddedLength);
+    paddedPayload.set(payload);
+    const layerInfoBlock = concat([u32(paddedLength), paddedPayload]);
+    const outerPayload = concat([layerInfoBlock, tail]);
+    const outerPadded = outerPayload.byteLength % 4 === 0
+      ? outerPayload
+      : concat([outerPayload, new Uint8Array(4 - (outerPayload.byteLength % 4))]);
+    return concat([
+      original.header,
+      original.colorModeData,
+      original.imageResources,
+      u32(outerPadded.byteLength),
+      outerPadded,
+      original.composite
+    ]);
+  };
+  const defaultTail = rebuildTail(original, rebuilt);
+  if (!defaultTail) return bail('tail rebuild failed');
+
+  const verify = (bytes: Uint8Array, expectTxt2: boolean): boolean => {
+    try {
+      const written = readPsd(bytes, {
+        skipLayerImageData: true,
+        skipCompositeImageData: true,
+        skipThumbnail: true,
+        skipLinkedFilesData: true,
+        totalMemoryLimit: 512 * 1024 * 1024
+      } as Parameters<typeof readPsd>[1]) as Psd;
+      if (countTextLayers(written.children) !== expectedTextCount) return false;
+      if (written.engineData) {
+        const report = inspectPsdTextLayout(written);
+        return expectTxt2 && report.layers.length === expectedTextCount;
+      }
+      return !expectTxt2;
+    } catch {
+      return false;
+    }
+  };
+
+  const rebuiltCheck = readPsd(rebuiltBytes, {
+    skipLayerImageData: true,
+    skipCompositeImageData: true,
+    skipThumbnail: true,
+    skipLinkedFilesData: true,
+    totalMemoryLimit: 512 * 1024 * 1024
+  } as Parameters<typeof readPsd>[1]) as Psd;
+  const expectedTextCount = countTextLayers(rebuiltCheck.children);
+
+  const rebuiltHasTxt2 = Boolean(rebuiltCheck.engineData);
+  const defaultBytes = assemble(selectedRecords, defaultTail);
+  if (verify(defaultBytes, rebuiltHasTxt2)) {
+    return { bytes: defaultBytes, preservedLayers, rewrittenLayers };
+  }
+  // Last resort: plain TySh without stale Txt2.
+  if (!rebuiltHasTxt2 && defaultBytes && verify(defaultBytes, false)) {
+    return { bytes: defaultBytes, preservedLayers, rewrittenLayers };
+  }
+  const noTxt2Tail = rebuildTail(original, rebuilt, null);
+  if (noTxt2Tail) {
+    const fallbackBytes = assemble(selectedRecords, noTxt2Tail);
+    if (verify(fallbackBytes, false)) return { bytes: fallbackBytes, preservedLayers, rewrittenLayers };
+  }
+  return bail('self-check failed');
 }
 
 export function inspectNativePsd(bytes: Uint8Array): ParsedRawPsd | undefined {

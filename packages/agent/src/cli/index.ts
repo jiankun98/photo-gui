@@ -417,6 +417,8 @@ export function createProgram(io: CliIo = defaultIo): Command {
     .option('--rasterize-text', 'rasterize text layers too, so the file displays correctly without installing fonts (text becomes non-editable)')
     .option('--generate-txt2', 'generate Txt2 for editable PSD text from font files (default)')
     .option('--no-generate-txt2', 'skip PSD Txt2 generation and keep the original text export path')
+    .option('--preserve-color-mode', 'preserve original PSD bit depth and color mode on rebuild (default)')
+    .option('--no-preserve-color-mode', 'rebuild PSD as 8-bit RGB even if source used another mode or bit depth')
     .requiredOption('--to <format>', 'output format: psd | sketch | figma | cgpkg')
     .option('--output <file>', 'output file path (default: sibling with target extension)')
     .option('--report <file>', 'write JSON conversion report to a file')
@@ -487,6 +489,7 @@ export function createProgram(io: CliIo = defaultIo): Command {
           fileName: inputName,
           outputFileName: path.basename(output),
           generateTextLayout: options.generateTxt2,
+          preserveColorMode: options.preserveColorMode !== false,
           ...(options.page ? { pageId: String(options.page) } : {}),
           ...(options.frame ? { frameId: String(options.frame) } : {}),
           ...(rasterize ? { rasterize } : {}),
@@ -509,6 +512,8 @@ export function createProgram(io: CliIo = defaultIo): Command {
           bytes: data.bytes.byteLength,
           sha256: sha256OfBytes(data.bytes),
           ...(data.preservedOriginal ? { preservedOriginal: true } : {}),
+          ...(data.nativeDelta ? { nativeDelta: data.nativeDelta } : {}),
+          ...(data.preservedFormat ? { preservedFormat: data.preservedFormat } : {}),
           warnings: data.warnings,
           unsupported: data.unsupported,
           degraded: data.degraded
