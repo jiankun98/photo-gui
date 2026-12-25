@@ -11,6 +11,7 @@ import type { RasterizeRequest, SceneRasterizer } from './scene-to-udd.js';
 import { exportCgpkg, type PackagePreviewRenderer } from './udd-to-cgpkg.js';
 
 export { importSceneToUdd };
+export { resolveFontAssetForStyle } from '@canvas-gui/formats-psd';
 export type { RasterizeRequest, SceneRasterizer };
 export { exportCgpkg };
 export type { PackagePreview, PackagePreviewRenderer } from './udd-to-cgpkg.js';
@@ -61,6 +62,8 @@ export interface ImportDesignOptions extends ImportOptions {
   rasterizeText?: boolean;
   /** Keep rendered previews alongside editable text. */
   textPreviews?: boolean;
+  /** Rasterizer used only for editable text preview bitmaps, never for non-text nodes. */
+  textPreviewRasterizer?: SceneRasterizer;
 }
 
 export interface ImportDesignResult extends ImportResult {
@@ -76,6 +79,10 @@ export interface ExportDesignOptions extends ExportOptions {
   preserveColorMode?: boolean;
   /** PSD only: resolve missing font binaries (e.g. from system fonts) for Txt2 generation. */
   resolveFontBytes?: (query: { family: string; postScriptName?: string; weight?: number }) => Promise<Uint8Array | undefined>;
+  /** PSD only: prefer matching external font bytes over embedded document font binaries for Txt2. */
+  preferResolvedFontBytes?: boolean;
+  /** PSD only: reports each unique font binary used for Txt2 composition. */
+  onFontUsed?: (font: { name: string; bytes: Uint8Array; origin: 'document' | 'resolved' }) => void;
   to: DesignFormat;
   renderPreview?: PackagePreviewRenderer;
 }
@@ -89,6 +96,14 @@ export interface ConvertOptions {
   preserveColorMode?: boolean;
   /** PSD only: resolve missing font binaries (e.g. from system fonts) for Txt2 generation. */
   resolveFontBytes?: (query: { family: string; postScriptName?: string; weight?: number }) => Promise<Uint8Array | undefined>;
+  /** PSD only: prefer matching external font bytes over embedded document font binaries for Txt2. */
+  preferResolvedFontBytes?: boolean;
+  /** PSD only: reports each unique font binary used for Txt2 composition. */
+  onFontUsed?: (font: { name: string; bytes: Uint8Array; origin: 'document' | 'resolved' }) => void;
+  /** PSD from `.cgpkg`: render bitmap previews for editable text only (requires `textPreviewRasterizer` or `rasterize`). */
+  textPreviews?: boolean;
+  /** Rasterizer used only for text previews, never for non-text nodes. */
+  textPreviewRasterizer?: SceneRasterizer;
   from?: DesignFormat;
   to: DesignFormat;
   fileName?: string;
@@ -112,6 +127,8 @@ export interface ConvertResult {
   from: DesignFormat;
   to: DesignFormat;
   document: UddDocument;
+  /** Asset store holding font/image binaries referenced by `document`. */
+  assets: AssetStore;
   original: ImportOriginal;
   warnings: Diagnostic[];
   unsupported: UddUnsupportedFeature[];
@@ -199,7 +216,8 @@ export async function importDesign(
       store,
       ...(options.rasterize ? { rasterize: options.rasterize } : {}),
       ...(options.rasterizeText ? { rasterizeText: options.rasterizeText } : {}),
-      ...(options.textPreviews ? { textPreviews: true } : {})
+      ...(options.textPreviews ? { textPreviews: true } : {}),
+      ...(options.textPreviewRasterizer ? { textPreviewRasterizer: options.textPreviewRasterizer } : {})
     });
     if (!sceneImported.ok || !sceneImported.data) {
       return failResult<ImportDesignResult>(sceneImported.errors, sceneImported.warnings);
@@ -290,7 +308,8 @@ export async function convertDesign(bytes: Uint8Array, options: ConvertOptions):
     ...(options.limits ? { limits: options.limits } : {}),
     ...(options.rasterize ? { rasterize: options.rasterize } : {}),
     ...(options.rasterizeText ? { rasterizeText: options.rasterizeText } : {}),
-    ...(options.to === 'psd' && options.rasterize && !options.rasterizeText ? { textPreviews: true } : {})
+    ...(options.to === 'psd' && (options.rasterize || options.textPreviews) && !options.rasterizeText ? { textPreviews: true } : {}),
+    ...(options.to === 'psd' && options.textPreviewRasterizer ? { textPreviewRasterizer: options.textPreviewRasterizer } : {})
   });
   if (!imported.ok || !imported.data) {
     return failResult<ConvertResult>(imported.errors, imported.warnings);
@@ -301,7 +320,7 @@ export async function convertDesign(bytes: Uint8Array, options: ConvertOptions):
   // Preserve the complete package when no format change is requested.
   if (from === 'cgpkg' && options.to === 'cgpkg') {
     return okResult<ConvertResult>({ bytes: bytes.slice(), fileName: outputFileName, mime: data.original.mime,
-      from, to: options.to, document: data.document, original: data.original,
+      from, to: options.to, document: data.document, assets: data.assets, original: data.original,
       warnings: data.warnings, unsupported: [], degraded: [] }, data.warnings);
   }
   // The package preview supplies the PSD composite when all source nodes were converted.
@@ -317,6 +336,8 @@ export async function convertDesign(bytes: Uint8Array, options: ConvertOptions):
     ...(options.to === 'psd' && options.preserveOriginal !== undefined ? { preserveOriginal: options.preserveOriginal } : {}),
     ...(options.to === 'psd' && options.preserveColorMode !== undefined ? { preserveColorMode: options.preserveColorMode } : {}),
     ...(options.to === 'psd' && options.resolveFontBytes ? { resolveFontBytes: options.resolveFontBytes } : {}),
+    ...(options.to === 'psd' && options.preferResolvedFontBytes ? { preferResolvedFontBytes: true } : {}),
+    ...(options.to === 'psd' && options.onFontUsed ? { onFontUsed: options.onFontUsed } : {}),
     ...(compositePng ? { compositePng } : {}),
     ...(options.renderPreview ? { renderPreview: options.renderPreview } : {}),
     ...(options.pageId ? { pageId: options.pageId } : {}),
@@ -355,6 +376,7 @@ export async function convertDesign(bytes: Uint8Array, options: ConvertOptions):
       from,
       to: options.to,
       document: data.document,
+      assets: data.assets,
       original: data.original,
       warnings,
       unsupported: data.unsupported,

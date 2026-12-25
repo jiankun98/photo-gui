@@ -26,9 +26,25 @@ function isComposableLine(line: string): boolean {
   return true;
 }
 
+export interface UsedTxt2Font {
+  /** PostScript name recorded in Txt2 FontSet. */
+  name: string;
+  /** Exact font binary whose glyph IDs and metrics Txt2 was composed with. */
+  bytes: Uint8Array;
+  origin: 'document' | 'resolved';
+}
+
 export interface Txt2GenerationOptions {
   /** Resolve missing font binary bytes (e.g. from locally installed fonts) when UDD assets lack them. */
   resolveFontBytes?: (query: { family: string; postScriptName?: string; weight?: number }) => Promise<Uint8Array | undefined>;
+  /**
+   * When true and `resolveFontBytes` is given, prefer external font bytes whose PostScript
+   * name matches the expected face over document-embedded font binaries. Useful with font
+   * delivery packages so delivered full fonts match Txt2 glyph IDs and carry complete glyph sets.
+   */
+  preferResolvedFontBytes?: boolean;
+  /** Reports each unique font binary actually used to compose Txt2 (once per binary). */
+  onFontUsed?: (font: UsedTxt2Font) => void;
 }
 
 // Scope: explicit lines of horizontal point text. Rotation and translation belong
@@ -153,6 +169,7 @@ export async function writeGeneratedLayout(
   if (!store || !targets.size || targets.size > 2048) throw new Error('Expected font assets and 1–2048 text layers');
   const fonts: EngineFont[] = [{ name: 'AdobeInvisFont', type: 0, script: 0 }];
   const faces = new Map<string, ReturnType<typeof readPointFont>>();
+  const reportedFaceKeys = new Set<string>();
   const editors: Dictionary[] = [];
   const expected: { text: LayerTextData; glyphLines: number[][]; weight?: number }[] = [];
   const replacements = new Map<Layer, LayerTextData>();
@@ -167,9 +184,21 @@ export async function writeGeneratedLayout(
         throw new Error('Rich text style runs and affine matrices are unsupported');
       }
       const asset = resolveFontAssetForStyle(inputStyle, document.assets.fonts);
+      const queryWeight = inputStyle?.fontWeight ?? asset?.weight;
       let bytes: Uint8Array | undefined;
       let fromDocumentAsset = false;
-      if (asset?.sha256 && store) {
+      if (options?.preferResolvedFontBytes && options.resolveFontBytes) {
+        const expectedPs = asset?.postScriptName ?? family;
+        const external = await options.resolveFontBytes({
+          family: family ?? '',
+          ...(asset?.postScriptName ? { postScriptName: asset.postScriptName } : {}),
+          ...(queryWeight !== undefined ? { weight: queryWeight } : {})
+        });
+        // Only substitute external bytes when they are the exact requested PostScript face,
+        // so Txt2 glyph IDs match the binary that will also be shipped in the font package.
+        if (external && (!expectedPs || readPointFont(external).name === expectedPs)) bytes = external;
+      }
+      if (!bytes && asset?.sha256 && store) {
         const found = await store.get(asset.sha256);
         if (found && sha256OfBytes(found.bytes) === asset.sha256) {
           bytes = found.bytes;
@@ -180,7 +209,7 @@ export async function writeGeneratedLayout(
         bytes = await options.resolveFontBytes({
           family,
           ...(asset?.postScriptName ? { postScriptName: asset.postScriptName } : {}),
-          ...((inputStyle?.fontWeight ?? asset?.weight) !== undefined ? { weight: inputStyle?.fontWeight ?? asset?.weight } : {})
+          ...(queryWeight !== undefined ? { weight: queryWeight } : {})
         });
       }
       if (!bytes) throw new Error('Missing font asset or system font file for ' + family);
@@ -194,6 +223,10 @@ export async function writeGeneratedLayout(
         faces.set(faceKey, font);
       }
       const { name, version, type, script } = font;
+      if (!reportedFaceKeys.has(faceKey)) {
+        reportedFaceKeys.add(faceKey);
+        options?.onFontUsed?.({ name, bytes, origin: fromDocumentAsset ? 'document' : 'resolved' });
+      }
       // Only trust asset postScriptName against document-supplied font bytes; when bytes came
       // from an external/system font file, that font's own name table is authoritative.
       if (fromDocumentAsset && asset?.postScriptName && asset.postScriptName !== name) {

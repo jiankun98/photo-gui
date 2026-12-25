@@ -13,9 +13,10 @@ import { Command } from 'commander';
 import { sha256OfBytes, toErrorShape } from '@canvas-gui/core/schema';
 import { convertDesign, detectDesignFormat, type SceneRasterizer } from '@canvas-gui/formats-convert';
 import { unpackPackage } from '@canvas-gui/core/package/browser';
-import { createNodePackagePreviewRenderer, createNodeRasterizer, resolveChromium } from './node-rasterizer.js';
+import { createCgpkgNodeRasterizer, createNodePackagePreviewRenderer, createNodeRasterizer, resolveChromium } from './node-rasterizer.js';
 import { unpackPackageFile } from '@canvas-gui/core/package';
 import { createSystemFontResolver } from './system-fonts.js';
+import { writeFontPackage } from './font-package.js';
 import { Project } from '../sdk/project.js';
 
 const EXIT_OK = 0;
@@ -421,6 +422,8 @@ export function createProgram(io: CliIo = defaultIo): Command {
     .option('--preserve-color-mode', 'preserve original PSD bit depth and color mode on rebuild (default)')
     .option('--no-preserve-color-mode', 'rebuild PSD as 8-bit RGB even if source used another mode or bit depth')
     .option('--no-system-fonts', 'do not look up missing font files from installed system fonts for PSD Txt2')
+    .option('--text-previews', 'render bitmap previews for editable PSD text from .cgpkg (needs Chromium/Edge); text stays editable and visible immediately on open')
+    .option('--font-package [dir]', 'also write a companion font folder (fonts/, fonts-map.json, 安装说明.md) with binaries matching Txt2; default <output>.fonts beside PSD')
     .requiredOption('--to <format>', 'output format: psd | sketch | figma | cgpkg')
     .option('--output <file>', 'output file path (default: sibling with target extension)')
     .option('--report <file>', 'write JSON conversion report to a file')
@@ -436,6 +439,20 @@ export function createProgram(io: CliIo = defaultIo): Command {
             message: '--generate-txt2 requires --to psd without --rasterize-text',
             stage: 'cli'
           });
+          return;
+        }
+        const useTextPreviews = options.textPreviews === true;
+        const wantFontPackage = Boolean(options.fontPackage);
+        if (useTextPreviews && (to !== 'psd' || options.rasterizeText)) {
+          process.exitCode = fail(io, { code: 'TEXT_PREVIEWS_CONFLICT', message: '--text-previews requires --to psd without --rasterize-text', stage: 'cli' });
+          return;
+        }
+        if (useTextPreviews && !path.basename(input).toLowerCase().endsWith('.cgpkg')) {
+          process.exitCode = fail(io, { code: 'TEXT_PREVIEWS_REQUIRES_CGPKG', message: '--text-previews currently renders previews from .cgpkg inputs', stage: 'cli' });
+          return;
+        }
+        if (wantFontPackage && to !== 'psd') {
+          process.exitCode = fail(io, { code: 'FONT_PACKAGE_REQUIRES_PSD', message: '--font-package requires --to psd', stage: 'cli' });
           return;
         }
         if (to !== 'psd' && to !== 'sketch' && to !== 'figma' && to !== 'cgpkg') {
@@ -486,13 +503,33 @@ export function createProgram(io: CliIo = defaultIo): Command {
             executeCanvasScripts: options.executeCanvasScripts === true
           });
         }
+        let textPreviewRasterizer: SceneRasterizer | undefined;
+        if (useTextPreviews) {
+          if (rasterize) {
+            textPreviewRasterizer = rasterize;
+          } else {
+            const built = await createCgpkgNodeRasterizer(bytes);
+            if (!built.ok) {
+              process.exitCode = fail(io, { code: built.error.code, message: built.error.message, stage: 'cli', suggestion: 'Set CG_CHROMIUM_EXECUTABLE or install Chrome/Edge' });
+              return;
+            }
+            textPreviewRasterizer = built.rasterizer;
+          }
+        }
+        const systemFontResolver = to === 'psd' && options.systemFonts !== false ? createSystemFontResolver() : undefined;
+        const usedFonts = new Map<string, { name: string; bytes: Uint8Array; origin: 'document' | 'resolved' }>();
         const result = await convertDesign(bytes, {
           to,
           fileName: inputName,
           outputFileName: path.basename(output),
           generateTextLayout: options.generateTxt2,
           preserveColorMode: options.preserveColorMode !== false,
-          ...(to === 'psd' && options.systemFonts !== false ? { resolveFontBytes: createSystemFontResolver() } : {}),
+          ...(systemFontResolver ? { resolveFontBytes: systemFontResolver } : {}),
+          ...(useTextPreviews && textPreviewRasterizer ? { textPreviews: true, textPreviewRasterizer } : {}),
+          ...(wantFontPackage ? {
+            preferResolvedFontBytes: true,
+            onFontUsed: (font: { name: string; bytes: Uint8Array; origin: 'document' | 'resolved' }) => { usedFonts.set(font.name, font); }
+          } : {}),
           ...(options.page ? { pageId: String(options.page) } : {}),
           ...(options.frame ? { frameId: String(options.frame) } : {}),
           ...(rasterize ? { rasterize } : {}),
@@ -506,6 +543,21 @@ export function createProgram(io: CliIo = defaultIo): Command {
         const data = result.data;
         await fs.mkdir(path.dirname(output), { recursive: true });
         await fs.writeFile(output, data.bytes);
+        let fontPackageReport: Awaited<ReturnType<typeof writeFontPackage>> | undefined;
+        if (wantFontPackage) {
+          const stemOut = path.basename(output).replace(/\.[^.]+$/, '');
+          const fontDir = typeof options.fontPackage === 'string' && options.fontPackage.trim() !== ''
+            ? path.resolve(options.fontPackage)
+            : path.join(path.dirname(output), `${stemOut}.fonts`);
+          fontPackageReport = await writeFontPackage({
+            directory: fontDir,
+            psdFileName: path.basename(output),
+            document: data.document,
+            store: data.assets,
+            usedFonts,
+            ...(systemFontResolver ? { resolveFontBytes: systemFontResolver } : {})
+          });
+        }
         const report = {
           ok: true,
           from: data.from,
@@ -517,6 +569,7 @@ export function createProgram(io: CliIo = defaultIo): Command {
           ...(data.preservedOriginal ? { preservedOriginal: true } : {}),
           ...(data.nativeDelta ? { nativeDelta: data.nativeDelta } : {}),
           ...(data.preservedFormat ? { preservedFormat: data.preservedFormat } : {}),
+          ...(fontPackageReport ? { fontPackage: fontPackageReport } : {}),
           warnings: data.warnings,
           unsupported: data.unsupported,
           degraded: data.degraded

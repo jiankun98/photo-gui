@@ -53,7 +53,7 @@ import {
 } from '@canvas-gui/formats-shared';
 import { writeWithNativeLayout } from './text-layout.js';
 import { resolveFontAssetForStyle, resolveLineHeightPx } from './font-resolve.js';
-import type { Txt2GenerationOptions } from './generate-text-layout.js';
+import type { Txt2GenerationOptions, UsedTxt2Font } from './generate-text-layout.js';
 import { psdDocumentDigest, readPsdNativeOrigin } from './native-origin.js';
 import { tryPatchNativeDelta } from './native-delta.js';
 import {
@@ -119,6 +119,13 @@ export interface PsdExportOptions extends ExportOptions {
    * so Txt2 can be generated even when UDD font assets lack embedded bytes.
    */
   resolveFontBytes?: Txt2GenerationOptions['resolveFontBytes'];
+  /**
+   * Txt2 only: prefer external font bytes from `resolveFontBytes` (when PostScript name matches)
+   * over embedded document font binaries. Useful with font delivery packages.
+   */
+  preferResolvedFontBytes?: boolean;
+  /** Txt2 only: reports each unique font binary used for composition so callers can ship matching font files. */
+  onFontUsed?: (font: UsedTxt2Font) => void;
 }
 
 interface ExportCtx {
@@ -1756,7 +1763,9 @@ export async function exportPsd(
         if (options.preserveNativeTextLayout) throw new Error('Select either generation or preservation');
         const { writeGeneratedLayout } = await import('./generate-text-layout.js');
         const generated = await writeGeneratedLayout(psd, psb, document, ctx.store, ctx.textLayers, {
-          ...(options.resolveFontBytes ? { resolveFontBytes: options.resolveFontBytes } : {})
+          ...(options.resolveFontBytes ? { resolveFontBytes: options.resolveFontBytes } : {}),
+          ...(options.preferResolvedFontBytes ? { preferResolvedFontBytes: true } : {}),
+          ...(options.onFontUsed ? { onFontUsed: options.onFontUsed } : {})
         });
         bytes = generated.bytes;
         for (const { name, weight, index } of generated.variableFonts) {
@@ -1778,7 +1787,9 @@ export async function exportPsd(
           try {
             const { writeGeneratedLayout } = await import('./generate-text-layout.js');
             const generated = await writeGeneratedLayout(psd, psb, document, ctx.store, ctx.textLayers, {
-              ...(options.resolveFontBytes ? { resolveFontBytes: options.resolveFontBytes } : {})
+              ...(options.resolveFontBytes ? { resolveFontBytes: options.resolveFontBytes } : {}),
+              ...(options.preferResolvedFontBytes ? { preferResolvedFontBytes: true } : {}),
+              ...(options.onFontUsed ? { onFontUsed: options.onFontUsed } : {})
             });
             bytes = generated.bytes;
             degraded.push({

@@ -16,6 +16,8 @@ import { convertDesign } from '@canvas-gui/formats-convert';
 import { COMPONENT_EXAMPLES, listComponents, listStyleGroups } from '@canvas-gui/widget';
 import { Project } from '../sdk/project.js';
 import { createSystemFontResolver } from '../cli/system-fonts.js';
+import { createCgpkgNodeRasterizer } from '../cli/node-rasterizer.js';
+import { writeFontPackage } from '../cli/font-package.js';
 
 export const MCP_SERVER_NAME = 'canvas-gui';
 export const MCP_SERVER_VERSION = '0.1.0';
@@ -775,24 +777,44 @@ export function createMcpServer(): McpServer {
         input: z.string(),
         output: z.string(),
         to: z.enum(['psd', 'sketch', 'figma']),
-        from: z.enum(['psd', 'sketch', 'figma']).optional(),
+        from: z.enum(['psd', 'sketch', 'figma', 'cgpkg']).optional(),
         generateTextLayout: z.boolean().optional().describe('Generate PSD Txt2 for editable text (default true)'),
         preserveColorMode: z.boolean().optional().describe('Preserve original PSD bit depth and color mode on rebuild (default true)'),
+        textPreviews: z.boolean().optional().describe('Render bitmap previews for editable PSD text from .cgpkg (needs Chromium/Edge); text stays editable and visible immediately on open'),
+        fontPackage: z.boolean().optional().describe('Write companion font folder (fonts/, fonts-map.json, install guide) with font binaries matching Txt2 beside output PSD'),
+        fontPackageDir: z.string().optional().describe('Directory for the font package (implies fontPackage: true)'),
         report: z.string().optional(),
         pageId: z.string().optional(),
         frameId: z.string().optional()
       }
     },
-    async ({ input, output, to, from, report, pageId, frameId, generateTextLayout, preserveColorMode }) => {
+    async ({ input, output, to, from, report, pageId, frameId, generateTextLayout, preserveColorMode, textPreviews, fontPackage, fontPackageDir }) => {
       try {
+        const wantTextPreviews = textPreviews === true;
+        const wantFontPackage = fontPackage === true || typeof fontPackageDir === 'string';
+        if (wantTextPreviews && to !== 'psd') return jsonResult({ ok: false, errors: [{ code: 'TEXT_PREVIEWS_CONFLICT', message: 'textPreviews requires to = psd', stage: 'mcp' }] }, true);
+        if (wantFontPackage && to !== 'psd') return jsonResult({ ok: false, errors: [{ code: 'FONT_PACKAGE_REQUIRES_PSD', message: 'fontPackage requires to = psd', stage: 'mcp' }] }, true);
         const inputPath = path.resolve(input);
         const outputPath = path.resolve(output);
         const bytes = new Uint8Array(await fs.readFile(inputPath));
+        let textPreviewRasterizer;
+        if (wantTextPreviews) {
+          const built = await createCgpkgNodeRasterizer(bytes);
+          if (!built.ok) return jsonResult({ ok: false, errors: [{ code: built.error.code, message: built.error.message, stage: 'mcp' }] }, true);
+          textPreviewRasterizer = built.rasterizer;
+        }
+        const systemFontResolver = to === 'psd' ? createSystemFontResolver() : undefined;
+        const usedFonts = new Map<string, { name: string; bytes: Uint8Array; origin: 'document' | 'resolved' }>();
         const result = await convertDesign(bytes, {
           to,
           generateTextLayout,
           ...(preserveColorMode !== undefined ? { preserveColorMode } : {}),
-          ...(to === 'psd' ? { resolveFontBytes: createSystemFontResolver() } : {}),
+          ...(systemFontResolver ? { resolveFontBytes: systemFontResolver } : {}),
+          ...(textPreviewRasterizer ? { textPreviews: true, textPreviewRasterizer } : {}),
+          ...(wantFontPackage ? {
+            preferResolvedFontBytes: true,
+            onFontUsed: (font: { name: string; bytes: Uint8Array; origin: 'document' | 'resolved' }) => { usedFonts.set(font.name, font); }
+          } : {}),
           ...(from ? { from } : {}),
           fileName: path.basename(inputPath),
           outputFileName: path.basename(outputPath),
@@ -804,6 +826,19 @@ export function createMcpServer(): McpServer {
         }
         await fs.mkdir(path.dirname(outputPath), { recursive: true });
         await fs.writeFile(outputPath, result.data.bytes);
+        let fontPackageReport: Awaited<ReturnType<typeof writeFontPackage>> | undefined;
+        if (wantFontPackage) {
+          const stemOut = path.basename(outputPath).replace(/\.[^.]+$/, '');
+          const fontDir = fontPackageDir ? path.resolve(fontPackageDir) : path.join(path.dirname(outputPath), `${stemOut}.fonts`);
+          fontPackageReport = await writeFontPackage({
+            directory: fontDir,
+            psdFileName: path.basename(outputPath),
+            document: result.data.document,
+            store: result.data.assets,
+            usedFonts,
+            ...(systemFontResolver ? { resolveFontBytes: systemFontResolver } : {})
+          });
+        }
         const payload = {
           ok: true,
           from: result.data.from,
@@ -815,6 +850,7 @@ export function createMcpServer(): McpServer {
           ...(result.data.preservedOriginal ? { preservedOriginal: true } : {}),
           ...(result.data.nativeDelta ? { nativeDelta: result.data.nativeDelta } : {}),
           ...(result.data.preservedFormat ? { preservedFormat: result.data.preservedFormat } : {}),
+          ...(fontPackageReport ? { fontPackage: fontPackageReport } : {}),
           warnings: result.data.warnings,
           unsupported: result.data.unsupported,
           degraded: result.data.degraded

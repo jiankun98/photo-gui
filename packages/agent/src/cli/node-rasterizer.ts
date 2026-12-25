@@ -15,7 +15,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { compileScene } from '@canvas-gui/core/compile';
 import { renderBuild, writeBuild } from '@canvas-gui/core/render';
-import type { PackageContents } from '@canvas-gui/core/package/browser';
+import { unpackPackage, type PackageContents } from '@canvas-gui/core/package/browser';
 import type { Scene, SceneNode } from '@canvas-gui/core/schema';
 import type { PackagePreviewRenderer, RasterizeRequest, SceneRasterizer } from '@canvas-gui/formats-convert';
 
@@ -139,6 +139,31 @@ export function createNodeRasterizer(options: NodeRasterizerOptions): SceneRaste
     } finally {
       await fs.rm(temp, { recursive: true, force: true });
     }
+  };
+}
+
+/** Build a Chromium node rasterizer for a `.cgpkg` byte payload (shared by CLI and MCP). */
+export async function createCgpkgNodeRasterizer(
+  bytes: Uint8Array,
+  options?: { executeCanvasScripts?: boolean }
+): Promise<
+  { ok: true; rasterizer: SceneRasterizer } | { ok: false; error: { code: string; message: string } }
+> {
+  const executablePath = await resolveChromium();
+  if (!executablePath) {
+    return { ok: false, error: { code: 'RASTERIZE_NO_CHROMIUM', message: 'Needs a Chromium/Chrome/Edge executable (set CG_CHROMIUM_EXECUTABLE or install Chrome/Edge)' } };
+  }
+  const unpacked = unpackPackage(bytes);
+  if (!unpacked.ok || !unpacked.data) {
+    return { ok: false, error: { code: 'CGPKG_UNPACK_FAILED', message: 'Cannot unpack .cgpkg for text preview rasterization' } };
+  }
+  return {
+    ok: true,
+    rasterizer: createNodeRasterizer({
+      contents: unpacked.data,
+      executablePath,
+      executeCanvasScripts: options?.executeCanvasScripts ?? false
+    })
   };
 }
 

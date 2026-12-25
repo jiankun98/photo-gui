@@ -73,6 +73,11 @@ export interface ImportSceneOptions {
   rasterizeText?: boolean;
   /** Render a bitmap preview alongside editable text for PSD consumers. */
   textPreviews?: boolean;
+  /**
+   * Optional rasterizer used only for editable text preview bitmaps (`preview === true`),
+   * leaving non-text nodes untouched by `options.rasterize` rules.
+   */
+  textPreviewRasterizer?: SceneRasterizer;
 }
 
 export interface ImportSceneResult {
@@ -634,7 +639,8 @@ export async function importSceneToUdd(
     padding = 0,
     preview = false
   ): Promise<UddNode | undefined> => {
-    if (!options.rasterize) {
+    const rasterizer = preview ? (options.textPreviewRasterizer ?? options.rasterize) : options.rasterize;
+    if (!rasterizer) {
       unsupported.push({
         feature: `scene.${node.type}`,
         nodeId: node.id,
@@ -662,7 +668,7 @@ export async function importSceneToUdd(
     try {
       // Avoid rendering oversized rotated bitmaps that the PSD exporter would discard.
       if (preview && width * height > 16_000_000) throw new Error('Text preview exceeds 16 million pixels');
-      png = await options.rasterize({
+      png = await rasterizer({
         node, frame, width, height,
         ...(padding ? { padding } : {}),
         ...(preview ? { textPreview: true } : {})
@@ -890,7 +896,7 @@ export async function importSceneToUdd(
           nodeId: node.id
         });
       }
-      const preview = options.textPreviews && options.rasterize
+      const preview = options.textPreviews && (options.textPreviewRasterizer ?? options.rasterize)
         ? await registerRaster(
             { ...node, style: textPreviewStyle(style, typeof runStyle.color === 'string' ? runStyle.color : undefined) },
             frame,
