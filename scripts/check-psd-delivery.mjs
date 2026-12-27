@@ -22,6 +22,12 @@ function planes(q) {
     assert.equal(object.placedLayer.id, q.linkedFiles[0].id);
     return [getLayerImageData(object).data, getLayerImageData(read(q.linkedFiles[0].data).children[0]).data];
   }
+  const top = q.children.at(-1);
+  if (top.mask?.userMaskFeather) {
+    assert.equal(top.mask.userMaskFeather, 8);
+    assert.equal(top.blendMode, 'difference');
+    return [getLayerMaskImageData(top).data];
+  }
   const group = q.children[1], [gradient, clip] = group.children;
   assert.equal(group.opacity, 160 / 255);
   assert.ok(gradient.mask && clip.clipping && clip.blendMode === 'multiply');
@@ -32,7 +38,9 @@ const list = [
   ['RGB32', '32 位 HDR', '调整红通道和蒙版。独立核对浮点样本，重开后高光为 1.25。'],
   ['CMYK8', '8 位 CMYK', '反转青色分色。输出前后另三路分色的压缩字节一致。'],
   ['CMYK16', '16 位 CMYK', '反转青色分色。独立核对青、品红、黄和黑通道。'],
-  ['Smart', '嵌入式智能对象', '修改嵌入 PSB 的红通道。另存后同时核对对象内容和外层缓存。']
+  ['Smart', '嵌入式智能对象', '修改嵌入 PSB 的红通道。另存后同时核对对象内容和外层缓存。'],
+  ['Turn', '旋转与缩放', '对象顺时针旋转 90°，原纵轴放大两倍。使用独立计算的目标像素，另存后核对变换四角及内部 PSB。'],
+  ['Feather', '16 位羽化蒙版', '反转差值图层的蒙版，保留 8 像素羽化。另存后检查原始蒙版和参数。']
 ];
 for (const [name, title, note] of list) {
   const prefix = 'plates-live/' + name + '-';
@@ -43,24 +51,33 @@ for (const [name, title, note] of list) {
   assert.ok(change.changed);
   report.views.push({ category, title: title + ' · 查看改动', left: '编辑前', right: '编辑后', note, ...change });
   for (const stage of ['source', 'expected']) live(prefix + stage + '.ps-live.json');
-  for (const stage of name === 'Smart' ? ['edited'] : ['edited', 'large']) {
+  for (const stage of ['Smart', 'Turn', 'Feather'].includes(name) ? ['edited'] : ['edited', 'large']) {
     const container = stage === 'large' ? 'PSB' : 'PSD';
     const run = live(prefix + stage + '.ps-live.json');
     assert.deepEqual(run.open.nativeLayers, run.reopen.nativeLayers);
     const doc = read(prefix + stage + '.ps-resaved.psd');
     assert.equal(doc.bitsPerChannel, expected.bitsPerChannel);
     assert.equal(doc.colorMode, expected.colorMode);
+    if (name === 'Turn') assert.deepEqual(doc.children.at(-1).placedLayer.transform,
+      expected.children.at(-1).placedLayer.transform);
     const errors = planes(doc).map((plane, i) => {
       assert.equal(plane.length, reference[i].length);
       const max = plane.reduce((m, v, j) => Math.max(m, Math.abs(v - reference[i][j])), 0);
       const levels = new Set(plane.filter((_, j) => j % 4 === 0)).size;
       assert.ok(max <= (doc.bitsPerChannel === 32 ? 2e-7 : doc.bitsPerChannel === 16 ? 1 : 0), name + ' ' + max);
-      if (i === 0 && doc.bitsPerChannel !== 8) assert.equal(levels, 1024);
+      if (i === 0 && doc.bitsPerChannel !== 8) assert.equal(levels, name === 'Feather' ? 2 : 1024);
       if (name === 'RGB32' && !i) assert.equal(plane[0], 1.25);
       return { max, levels, first: plane[0] };
     });
     const visual = compare(png('expected'), png(stage));
     assert.equal(visual.changed, 0, name + ' ' + container);
+    if (name === 'Feather') {
+      live(prefix + 'preview.ps-live.json');
+      const diff = compare(png(stage), png('preview'));
+      assert.ok(diff.mae < 0.1 && diff.max <= 4);
+      report.views.push({ category, title: '蒙版羽化 · 合成预览', left: 'Photoshop 分层渲染', right: '程序合成预览',
+        note: '同一编辑结果，比较程序计算的高斯羽化和 Photoshop 的实际渲染。', ...diff });
+    }
     report.cases.push({ name, container, errors, visual });
     report.views.push({ category, title: title + ' · ' + container + ' 验证', left: '独立预期图', right: '实际输出图', note, ...visual });
   }

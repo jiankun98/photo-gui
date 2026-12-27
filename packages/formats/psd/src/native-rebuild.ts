@@ -160,17 +160,24 @@ export function replaceColorModeDataSection(psdBytes: Uint8Array, sectionWithLen
 
 type BlendFn = (sr: number, sg: number, sb: number, dr: number, dg: number, db: number) => [number, number, number];
 
+function components(fn: (source: number, backdrop: number) => number): BlendFn {
+  return (sr, sg, sb, dr, dg, db) => [fn(sr, dr), fn(sg, dg), fn(sb, db)];
+}
+
+function overlay(s: number, d: number) {
+  return d < 127.5 ? 2 * s * d / 255 : 255 - 2 * (255 - s) * (255 - d) / 255;
+}
+
 const BLENDS: Record<string, BlendFn> = {
   normal: (sr, sg, sb) => [sr, sg, sb],
   multiply: (sr, sg, sb, dr, dg, db) => [(sr * dr) / 255, (sg * dg) / 255, (sb * db) / 255],
   screen: (sr, sg, sb, dr, dg, db) => [255 - ((255 - sr) * (255 - dr)) / 255, 255 - ((255 - sg) * (255 - dg)) / 255, 255 - ((255 - sb) * (255 - db)) / 255],
   darken: (sr, sg, sb, dr, dg, db) => [Math.min(sr, dr), Math.min(sg, dg), Math.min(sb, db)],
   lighten: (sr, sg, sb, dr, dg, db) => [Math.max(sr, dr), Math.max(sg, dg), Math.max(sb, db)],
-  overlay: (sr, sg, sb, dr, dg, db) => [
-    dr < 128 ? (2 * sr * dr) / 255 : 255 - (2 * (255 - sr) * (255 - dr)) / 255,
-    dg < 128 ? (2 * sg * dg) / 255 : 255 - (2 * (255 - sg) * (255 - dg)) / 255,
-    db < 128 ? (2 * sb * db) / 255 : 255 - (2 * (255 - sb) * (255 - db)) / 255
-  ]
+  overlay: components(overlay),
+  'hard light': components((s, d) => overlay(d, s)),
+  difference: components((s, d) => Math.abs(s - d)),
+  exclusion: components((s, d) => s + d - 2 * s * d / 255)
 };
 
 interface RgbaBuf {
@@ -184,7 +191,7 @@ function compositeOver(dst: RgbaBuf, src: RgbaBuf, srcLeft: number, srcTop: numb
   if (opacity <= 0) return;
   const peak = dst.data instanceof Float32Array ? 1 : dst.data instanceof Uint16Array ? 65535 : 255;
   const scale = peak / 255;
-  const store = (v: number) => peak === 1 ? v : Math.round(v);
+  const store = (v: number) => peak === 1 ? v : Math.max(0, Math.min(peak, Math.round(v)));
   const x0 = Math.max(0, Math.round(srcLeft));
   const y0 = Math.max(0, Math.round(srcTop));
   const x1 = Math.min(dst.width, Math.round(srcLeft + src.width));
@@ -222,20 +229,49 @@ function compositeOver(dst: RgbaBuf, src: RgbaBuf, srcLeft: number, srcTop: numb
 
 type Coverage = (x: number, y: number) => number;
 
-function coverage(layer: Layer): Coverage | undefined {
+// Separable Gaussian for small raster feathers. Clamp at canvas edges, use
+// the mask default outside its own bounds and apply density after filtering.
+function feather(sample: Coverage, width: number, height: number, sigma: number): Coverage {
+  const radius = Math.ceil(2.5 * sigma);
+  const size = width * height;
+  if (!Number.isFinite(radius) || size > 16000000 || size * (2 * radius + 1) > 128000000 || radius > 512)
+    return sample; // retain the raw mask and report approximate preview
+  const weights = Float64Array.from({ length: radius * 2 + 1 }, (_, i) =>
+    Math.exp(-0.5 * ((i - radius) / sigma) ** 2));
+  const total = weights.reduce((a, b) => a + b);
+  for (let i = 0; i < weights.length; i++) weights[i] /= total;
+  const temp = new Float32Array(size);
+  for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+    let sum = 0;
+    for (let i = -radius; i <= radius; i++)
+      sum += weights[i + radius] * sample(Math.max(0, Math.min(width - 1, x + i)), y);
+    temp[y * width + x] = sum;
+  }
+  return (x, y) => {
+    let sum = 0;
+    for (let i = -radius; i <= radius; i++)
+      sum += weights[i + radius] * temp[Math.max(0, Math.min(height - 1, y + i)) * width + x];
+    return sum;
+  };
+}
+
+function coverage(layer: Layer, dst: RgbaBuf): Coverage | undefined {
   const mask = layer.mask;
   if (!mask || mask.disabled) return;
   const image = layer.rawData ? getLayerMaskImageData(layer) : mask.imageData;
   const peak = image?.data instanceof Float32Array ? 1 : image?.data instanceof Uint16Array ? 65535 : 255;
   const density = mask.userMaskDensity ?? 1;
   const background = (mask.defaultColor ?? 0) / 255;
-  return (x, y) => {
+  const sample: Coverage = (x, y) => {
     x -= mask.left ?? 0;
     y -= mask.top ?? 0;
     const v = image && x >= 0 && y >= 0 && x < image.width && y < image.height
       ? image.data[(y * image.width + x) * 4] / peak : background;
-    return 1 - density * (1 - Math.max(0, Math.min(1, v)));
+    return Math.max(0, Math.min(1, v));
   };
+  const sigma = mask.userMaskFeather ?? 0;
+  const filtered = sigma > 0 ? feather(sample, dst.width, dst.height, sigma) : sample;
+  return (x, y) => 1 - density * (1 - filtered(x, y));
 }
 
 function buffer(dst: RgbaBuf): RgbaBuf {
@@ -255,7 +291,7 @@ function paintList(dst: RgbaBuf, layers: Layer[], lockAlpha = false): void {
     const opacity = Math.max(0, Math.min(1, layer.opacity ?? 1));
     if (opacity <= 0) continue;
     const blend = BLENDS[layer.blendMode ?? 'normal'] ?? BLENDS.normal!;
-    const mask = coverage(layer);
+    const mask = coverage(layer, dst);
     // Apply a clipping stack to the base color before applying its mask,
     // opacity and blend mode. Clipped layers must not accumulate extra alpha.
     if (!lockAlpha && layers[i + 1]?.clipping) {

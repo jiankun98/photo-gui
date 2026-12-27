@@ -115,6 +115,62 @@ for (const bits of [16, 32]) {
   save('Smart-source', original);
   save('Smart-expected', smart(rgb));
   save('Smart-edited', output.bytes);
+  // Rotate clockwise and stretch the object's original Y axis twofold.
+  // Construct the oracle directly by walking source rows in reverse order.
+  const turn = pixels => {
+    const w = height * 2, h = width, data = new Type(w * h * 4);
+    for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) {
+      const row = height - 1 - Math.floor(i / 2);
+      const neighbor = Math.max(0, Math.min(height - 1, row + (i % 2 ? -1 : 1)));
+      for (let c = 0; c < 4; c++) data[(j * w + i) * 4 + c] = Math.round(
+        (3 * pixels.data[(row * width + j) * 4 + c] + pixels.data[(neighbor * width + j) * 4 + c]) / 4);
+    }
+    const imageData = { width: w, height: h, data };
+    return writePsdUint8Array({ width: w, height: h, bitsPerChannel: bits, imageData,
+      linkedFiles: [{ id, name: 'Artwork.psb', type: '8BPB', data: object(pixels) }],
+      children: [{ id: 7, name: 'Paper', imageData: { width: w, height: h, data: new Type(data.length).fill(peak) } },
+        { id: 8, name: 'Rotated', imageData, placedLayer: { id, type: 'raster', width, height,
+          transform: [w, 0, w, h, 0, h, 0, 0] } }] });
+  };
+  const rotated = turn(raster), target = turn(rgb);
+  const turnEdit = await editPsdChannels(rotated, { edits: operations });
+  equal(getLayerImageData(read(turnEdit.bytes).children[1]).data, getLayerImageData(read(target).children[1]).data, 1);
+  save('Turn-source', rotated);
+  save('Turn-expected', target);
+  save('Turn-edited', turnEdit.bytes);
+  const shared = read(original);
+  const twin = shared.children[1];
+  shared.children.push({ ...twin, id: 9, name: 'Mirror', placedLayer: { ...twin.placedLayer,
+    transform: [width, 0, 0, 0, 0, height, width, height] } });
+  const sharedEdit = read((await editPsdChannels(writePsdUint8Array(shared), { edits: operations })).bytes);
+  equal(getLayerImageData(sharedEdit.children[1]).data, rgb.data, 1);
+  equal(getLayerImageData(sharedEdit.children[2]).data, raster.data, 1);
+  shared.children[2].placedLayer.transform[4] += 1;
+  await assert.rejects(editPsdChannels(writePsdUint8Array(shared), { edits: operations }), /rectangular|perspective/);
+
+  // Compare the stored preview against a known Gaussian step, and the
+  // editable layer against a separately created Photoshop control.
+  const paper = make(() => [0, 0, 0, 1]), white = make(() => [1, 1, 1, 1]);
+  const soft = reverse => writePsdUint8Array({ width, height, bitsPerChannel: bits, imageData: paper, children: [
+    { id: 4, name: 'Paper', imageData: paper },
+    { id: 7, name: 'Feather', imageData: white, blendMode: 'difference',
+      mask: { defaultColor: 0, userMaskFeather: 8, imageData: make(x => {
+        const value = Number((x < 0.5) === reverse);
+        return [value, value, value, 1];
+      }) } }
+  ] });
+  const sharp = soft(true);
+  const blurred = await editPsdChannels(sharp, { edits: [edits[1]] });
+  assert.match(blurred.warnings.join(' '), /Approximate merged preview/);
+  const preview = readPsd(blurred.bytes, { useImageData: true, skipLayerImageData: true }).imageData;
+  const center = Math.floor(width / 2);
+  assert.ok(Math.abs(preview.data[4 * center] / peak - 0.525) < 0.005);
+  assert.ok(Math.abs(preview.data[4 * (center - 8)] / peak - 0.173) < 0.01);
+  save('Feather-source', sharp);
+  save('Feather-expected', soft(false));
+  save('Feather-edited', blurred.bytes);
+  save('Feather-preview', writePsdUint8Array({ width, height, bitsPerChannel: bits, imageData: preview,
+    children: [{ name: 'Merged', imageData: preview }] }));
   const external = smart(raster, true);
   const linked = await editPsdChannels(external, { edits: [edits[0]], availableLinks: new Set() });
   assert.match(linked.warnings.join(' '), /Missing external link/);

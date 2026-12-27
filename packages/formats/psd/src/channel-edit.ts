@@ -17,7 +17,7 @@ export type ChannelEdit = {
   edit: (plane: Plane) => void;
 } | {
   layerId: number;
-  /** Edit an embedded, full-size, untransformed PSD/PSB and refresh all its instances. */
+  /** Edit an embedded RGB PSD/PSB and refresh all its instances. */
   embedded: ChannelEdit[];
 };
 
@@ -118,20 +118,66 @@ function composite(doc: Psd) {
   return { inks };
 }
 
+// Sample pixel centers in the original object. Restrict the cache to complete
+// rectangular instances so a channel edit cannot silently crop new content.
+function transformCache(layer: Layer, image: PixelData): PixelData {
+  const placed = layer.placedLayer!;
+  const t = placed.transform, other = placed.nonAffineTransform;
+  const { left = 0, top = 0 } = layer;
+  const width = layer.right! - left, height = layer.bottom! - top;
+  pixels(width, height);
+  if (t.length !== 8 || !t.every(Number.isFinite) ||
+      (other && (other.length !== 8 || other.some((v, i) => v !== t[i]))) ||
+      (placed.width !== undefined && placed.width !== image.width) ||
+      (placed.height !== undefined && placed.height !== image.height))
+    throw Error('Unsupported smart object dimensions or perspective');
+  const [x, y, x1, y1, x2, y2, x3, y3] = t;
+  const ux = x1 - x, uy = y1 - y, vx = x3 - x, vy = y3 - y;
+  if (x2 !== x + ux + vx || y2 !== y + uy + vy ||
+      !((!ux && !vy && uy && vx) || (!uy && !vx && ux && vy)) ||
+      Math.min(x, x1, x2, x3) !== left || Math.min(y, y1, y2, y3) !== top ||
+      Math.abs(ux || vx) !== width || Math.abs(uy || vy) !== height)
+    throw Error('Expected complete, rectangular smart object bounds and a right-angle transform');
+  if (ux === image.width && vy === image.height) return image;
+  const src = image.data, count = width * height * 4;
+  const data = src instanceof Float32Array ? new Float32Array(count) :
+    src instanceof Uint16Array ? new Uint16Array(count) : new Uint8ClampedArray(count);
+  const store = data instanceof Float32Array ? (n: number) => n : Math.round;
+  const u = ux || uy, v = vx || vy;
+  for (let j = 0; j < height; j++) for (let i = 0; i < width; i++) {
+    const dx = left + i + 0.5 - x, dy = top + j + 0.5 - y;
+    const a = Math.max(0, Math.min(image.width - 1, (ux ? dx : dy) * image.width / u - 0.5));
+    const b = Math.max(0, Math.min(image.height - 1, (vx ? dx : dy) * image.height / v - 0.5));
+    const ix = Math.floor(a), iy = Math.floor(b), fx = a - ix, fy = b - iy;
+    const p = (j * width + i) * 4, q = (iy * image.width + ix) * 4;
+    if (!fx && !fy) {
+      for (let c = 0; c < 4; c++) data[p + c] = src[q + c];
+      continue;
+    }
+    // Bilinear interpolation in premultiplied native precision prevents
+    // transparent neighbors leaking their RGB into visible edges.
+    const r = q + (fx ? 4 : 0), step = fy ? image.width * 4 : 0;
+    const w0 = (1 - fx) * (1 - fy) * src[q + 3], w1 = fx * (1 - fy) * src[r + 3];
+    const w2 = (1 - fx) * fy * src[q + step + 3], w3 = fx * fy * src[r + step + 3];
+    const alpha = w0 + w1 + w2 + w3;
+    if (alpha > 0) for (let c = 0; c < 3; c++)
+      data[p + c] = store((w0 * src[q+c] + w1 * src[r+c] + w2 * src[q+step+c] + w3 * src[r+step+c]) / alpha);
+    data[p + 3] = store(alpha);
+  }
+  return { width, height, data };
+}
+
 function updateCache(layer: Layer, image: PixelData) {
   const placed = layer.placedLayer!, raw = layer.rawData;
-  const { width, height, data } = image;
-  const { left: x = 0, top: y = 0 } = layer;
-  const corners = [x, y, x + width, y, x + width, y + height, x, y + height];
+  const { width: w, height: h } = image;
   // Photoshop and ag-psd both emit an identity 4x4 warp mesh for unwarped instances.
   const warp = placed.warp, points = warp?.customEnvelopeWarp?.meshPoints;
   const identity = !warp || warp.style === 'none' || (warp.style === 'custom' && !warp.value &&
     !warp.perspective && !warp.perspectiveOther && warp.uOrder === 4 && warp.vOrder === 4 && points?.length === 16 &&
-    points.every((p, i) => Math.abs(p.x - width * (i % 4) / 3) < 1e-6 && Math.abs(p.y - height * Math.floor(i / 4) / 3) < 1e-6));
-  if (!raw || placed.external || placed.filter || !identity ||
-      layer.right !== x + width || layer.bottom !== y + height ||
-      [placed.transform, placed.nonAffineTransform].some(t => t && (t.length !== 8 || t.some((v, i) => v !== corners[i]))))
-    throw Error('Embedded image requires full-size, axis-aligned instances without filters or warps');
+    points.every((p, i) => Math.abs(p.x - w * (i % 4) / 3) < 1e-6 && Math.abs(p.y - h * Math.floor(i / 4) / 3) < 1e-6));
+  if (!raw || placed.external || placed.filter || !identity)
+    throw Error('Embedded image requires instances without filters or warps');
+  const { width, height, data } = transformCache(layer, image);
   for (let c = 0; c < 4; c++) {
     const channel = raw.channels.find(ch => ch.id === (c === 3 ? -1 : c));
     const plane = data instanceof Float32Array ? new Float32Array(width * height) :

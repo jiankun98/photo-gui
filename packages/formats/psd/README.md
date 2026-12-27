@@ -114,7 +114,7 @@ if (!result.ok) throw new Error(JSON.stringify(result.errors));
 
 - 使用 72 ppi、RGB8 画布。框原点为段落左上角或点文字基线锚点。支持 `point`、`paragraph`、`vertical`、`arc` 和 `curve`。弧形使用 `bend` 百分比，曲线使用相对框原点的三次贝塞尔控制点，见[路径样稿](../../../scripts/fixtures/path.layout.json)。竖排、弧形、曲线限单行。
 - HarfBuzz 与 bidi-js 处理塑形与双向顺序。字体轮廓生成图层预览，TySh 和 Txt2 记录可编辑文字。区域文字按字形宽度折行，包含常用中文标点的比例宽度及避头处理。提供 `fontVariationSettings` 时按字体轴范围校验。
-- 缺字、字号区间切开字素、溢出段落高度、超出路径长度、仿射或旋转变换等不支持情形返回 `PSD_TEXT_COMPOSITION`。不要同时指定原生保留或外部合成图。字体须在 Photoshop 端匹配。独立预览和 Photoshop 重排的抗锯齿、弧形及基线可能有差异。
+- 缺字、字号区间切开字素、溢出段落高度、超出路径长度、仿射或旋转变换等不支持情形返回 `PSD_TEXT_COMPOSITION`。不要同时指定原生保留或外部合成图。字体须在 Photoshop 端匹配。独立预览将水平基线吸附到像素网格，Txt2 保留小数坐标。弧形按内侧弦长计算半径。段落用 `crisp`，中文点文字及竖排保留 `sharp` 以避免本机 Photoshop 告警。字体栅格化仍可能有局部差异。
 
 ### ICC 转换
 
@@ -130,6 +130,7 @@ const { bytes, textLayers } = await convertPsdIcc(input, {
 - 读取内嵌源配置，按目标 ICC 决定 RGB 或 CMYK 并嵌入目标配置。缺失、损坏、模式不符或无法建立变换时抛错。意图可选 `relative`、`perceptual`、`absolute`、`saturation`。默认相对色度、开启黑点补偿、关闭抖动。8 位可选有序抖动，16 位保持整数通道精度。
 - 输入限 RGB/CMYK 8 或 16 位，每画布及单层上限 3200 万像素，合成图需不透明、无专色并使用原始或 RLE 压缩。分层保留像素透明度、文字及样式。调整层、智能对象、含颜色的矢量层和图层效果需另选 `flatten: true` 校样，输出单层。分层输出的合成预览取自源合成图，Photoshop 按目标色域重新混合后可能出现局部色差。
 - 对普通 RGB8 图文转 CMYK8 的样稿，实测启用 `refineInks: true` 调整小色板量化，同时用 `compensateTextEdges: true` 校正不透明底色上的文字边缘。两项默认关闭。前者不能与抖动同时开启，后者要求无组、正常混合、全不透明度、无蒙版及剪贴。边缘补偿仅修改当前背景对应的文字缓存，改字、移动或换底后需重新检查。
+- 需要保持半透明图层在当前背景上的外观时，可用 `compensateBlends: true`，默认关闭。支持 RGB8 分层输入、正常、正片叠底、滤色及图层不透明度。每个参与混合的可见像素需有不透明底，不支持组、蒙版、剪贴或压平。按原图叠加结果反算目标前景，再通过 ICC 逆变换比较候选颜色。此模式覆盖文字边缘补偿，保留原透明度和混合模式，但会改变图层自身的色值。后续换底、移动、改字均需重新核对。CMYK 色域外颜色仍会有偏差。
 - Vite 等打包器应发布 HarfBuzz 和 LittleCMS 的 WASM 资源。可用 `wasmUrl` 指定 lcms.wasm 的访问地址。例见[浏览器端逐字节验证](../../../scripts/check-independent-browser.mjs)。
 
 ### 独立生成实机复验
@@ -250,8 +251,8 @@ const { bytes, warnings } = await editPsdChannels(input, {
 
 - 回调同步原地修改一维平面，按从左至右、从上到下存储。默认沿用容器类型。支持 RGB 的 `red/green/blue`、CMYK 的 `cyan/magenta/yellow/black`，及已有的 `alpha`、`mask`。蒙版宽高独立于图层。8/16 位分别为 Uint8Array、Uint16Array，数值增大代表墨量或覆盖率增加。RGB32 为 Float32Array，颜色可超过 1，蒙版与透明度须在 0–1 内。
 - 本路径保留原 ICC 配置与未改动通道的压缩载荷。切换容器时会转换 RLE 行长度表。分色编辑不经过 RGB。CMYK 要求最终合成图不透明。画布和单层均限制 1600 万像素，解码时还受内存限制。32 位 RGB 写入 ZIP 预测编码。额外专色、重复 ID、无效样本和未绑定通道会报错。
-- 合成预览考虑栅格蒙版、剪贴栈、组透明度和常见混合模式。图层效果、调整层、矢量及羽化蒙版等会提示预览近似，交付前请检查 `warnings` 和 Photoshop 实机外观。
-- 嵌入对象使用 `{ layerId: 8, embedded: [{ layerId: 23, channel: 'red', edit }] }`。支持同位深 RGB PSD/PSB、原尺寸轴对齐实例，最多三层嵌套。所有共享实例同时更新。缩放、变形、滤镜及外链写入会失败。只保留外链记录，不读取外部路径。可传 `availableLinks: new Set([...])`，按链接 GUID 识别缺失资源，未传时提示未核验。
+- 合成预览考虑栅格蒙版、剪贴栈、组透明度和常见混合模式，包括强光、差值、排除。小范围羽化使用两遍高斯滤波，半径取羽化量的 2.5 倍向上取整。半径超过 512 或单遍采样超过 1.28 亿次时使用原始蒙版计算预览。羽化参数和原始蒙版始终保留。图层效果、调整层、矢量及羽化蒙版等会提示预览近似，交付前请检查 `warnings` 和 Photoshop 实机外观。
+- 嵌入对象使用 `{ layerId: 8, embedded: [{ layerId: 23, channel: 'red', edit }] }`。支持同位深 RGB PSD/PSB，最多三层嵌套。所有共享实例同时更新。支持完整矩形边界内的缩放、镜像、90° 整数倍旋转及组合。缩放按原生精度预乘透明度后双线性采样，与 Photoshop 重新采样可能有差异。裁切边界、任意角度、透视、变形、滤镜及外链写入会失败。只保留外链记录，不读取外部路径。可传 `availableLinks: new Set([...])`，按链接 GUID 识别缺失资源，未传时提示未核验。
 
 ### 字体交付与大文件复验
 
