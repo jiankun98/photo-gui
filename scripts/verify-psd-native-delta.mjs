@@ -84,6 +84,47 @@ const fixture = {
   }
 };
 
+// These cases must work without adding or editing a single surviving layer.
+async function verifyStructureOnly(label, children, edit) {
+  const source = writePsdUint8Array({ ...fixture, children }, { generateThumbnail: false });
+  const { document, assets } = (await importPsd(source, { fileName: 'structure.psd' })).data;
+  const layers = document.pages[0].children[0].children;
+  edit(layers);
+  const result = await exportPsd(document, { assets });
+  assert.ok(result.ok, JSON.stringify(result.errors));
+  const before = inspectNativePsd(source);
+  const after = inspectNativePsd(result.data.bytes);
+  const parsed = readPsd(result.data.bytes, { skipLayerImageData: true, skipCompositeImageData: true, skipThumbnail: true });
+  let count = 0;
+  function check(nodes, written, prefix) {
+    assert.deepEqual(written.map(l => l.name), nodes.map(n => n.name), label);
+    nodes.forEach((node, index) => {
+      const ref = prefix + '/' + index;
+      const original = before.records[before.refToRecord.get(node.source.rawRef)];
+      const actual = after.records[after.refToRecord.get(ref)];
+      assert.deepEqual(actual.recordBytes, original.recordBytes, label + ': ' + node.name);
+      assert.deepEqual(actual.channels, original.channels, label + ': ' + node.name);
+      count++;
+      const layer = written[index];
+      if (node.name === 'Masked Native') {
+        assert.ok(layer.mask && layer.clipping && layer.effects?.outerGlow, label);
+      }
+      if (node.children?.length) check(node.children, layer.children, ref + '/children');
+    });
+  }
+  assert.ok(result.data.nativeDelta, label);
+  check(layers, parsed.children, 'layers');
+  assert.deepEqual(result.data.nativeDelta, { preservedLayers: count, rewrittenLayers: 0 });
+  assert.ok(!result.data.degraded.some(d => d.feature === 'mask.layer'), label);
+  assert.ok(!result.warnings.some(w => w.code === 'PSD_EXPORT_MASK_DROPPED'), label);
+  assert.deepEqual(after.imageResources, before.imageResources);
+
+  const forced = await exportPsd(document, { assets, preserveOriginal: false });
+  assert.ok(forced.ok && !forced.data.nativeDelta && !forced.data.preservedOriginal, label);
+  assert.ok(forced.data.degraded.some(d => d.feature === 'mask.layer'), label);
+  return result.data.bytes;
+}
+
 async function main() {
   const source = writePsdUint8Array(fixture, { generateThumbnail: false });
   const imported = await importPsd(source, { fileName: 'blank-delta.psd' });
@@ -112,6 +153,19 @@ async function main() {
   assert.ok(exported.data.nativeDelta, 'expected native delta patch');
   assert.equal(exported.data.nativeDelta.rewrittenLayers, 1);
   assert.ok(exported.data.nativeDelta.preservedLayers >= 2);
+  assert.ok(!exported.data.degraded.some(d => d.feature === 'mask.layer'));
+
+  // Only suppress the provisional mask warning when the layer was actually preserved.
+  const changedMaskLayer = structuredClone(document);
+  collectUddNodes(changedMaskLayer).find(n => n.id === masked.id).opacity = 0.4;
+  const rewritten = await exportPsd(changedMaskLayer, { assets });
+  assert.equal(rewritten.data.nativeDelta?.rewrittenLayers, 1);
+  assert.ok(rewritten.data.degraded.some(d => d.feature === 'mask.layer' && d.nodeId === masked.id));
+  assert.ok(rewritten.warnings.some(w => w.code === 'PSD_EXPORT_MASK_DROPPED' && w.nodeId === masked.id));
+
+  // Bypassing byte passthrough alone must not create a spurious structural delta.
+  const unchanged = await exportPsd(document, { assets, generateTextLayout: false });
+  assert.ok(unchanged.ok && !unchanged.data.nativeDelta && !unchanged.data.preservedOriginal);
 
   const originalRaw = inspectNativePsd(source);
   const patchedRaw = inspectNativePsd(exported.data.bytes);
@@ -146,7 +200,19 @@ async function main() {
   assert.ok(patchedEditable);
   assert.ok(Math.abs(patchedEditable.opacity - 0.35) < 0.01);
 
-  // Structural changes (add/remove/reorder non-text layers) also preserve untouched raw records via native delta.
+  const deleted = await verifyStructureOnly('delete last', fixture.children, layers => layers.pop());
+  const reordered = await verifyStructureOnly('reorder', fixture.children, layers => layers.reverse());
+  const [blank, maskedLayer, editableLayer] = fixture.children;
+  await verifyStructureOnly('move between groups', [
+    { name: 'A', children: [blank, maskedLayer] },
+    { name: 'B', children: [editableLayer] }
+  ], layers => layers[1].children.push(layers[0].children.pop()));
+  // Moving a sibling into the preceding group keeps the same preorder traversal.
+  await verifyStructureOnly('reparent', [
+    { name: 'Group', children: [blank] }, maskedLayer, editableLayer
+  ], layers => layers[0].children.push(...layers.splice(1, 1)));
+
+  // Reordering combined with a newly created layer.
   const added = structuredClone(document);
   const frame = added.pages[0].children[0];
   const origOrderNames = frame.children.map((n) => n.name);
@@ -191,8 +257,10 @@ async function main() {
     await fs.mkdir(demoDir, { recursive: true });
     await fs.writeFile(path.join(demoDir, 'blank-demo.psd'), source);
     await fs.writeFile(path.join(demoDir, 'blank-demo-edited.psd'), exported.data.bytes);
+    await fs.writeFile(path.join(demoDir, 'blank-demo-delete.psd'), deleted);
+    await fs.writeFile(path.join(demoDir, 'blank-demo-reorder.psd'), reordered);
   }
-  console.log('PSD native delta patch checks passed (pixel + add/remove/reorder + safe fallbacks)');
+  console.log('PSD native delta checks passed (pixel, add, delete, reorder, reparent, mask diagnostics, forced rebuild)');
 }
 
 await main();

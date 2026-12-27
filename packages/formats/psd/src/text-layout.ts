@@ -1,8 +1,9 @@
 import { readPsd, writePsdUint8Array, type Layer, type LayerTextData, type ParagraphStyle, type Psd } from 'ag-psd';
 import { parseEngineData } from 'ag-psd/dist/engineData.js';
-import { sha256OfBytes } from '@canvas-gui/core/schema';
+import { sha256OfBytes, sha256OfText } from '@canvas-gui/core/schema';
+import { psdDocumentDigest, readPsdNativeOrigin } from './native-origin.js';
 import { textPreviewSignature, type AssetStore, type UddDocument, type UddTextNode } from '@canvas-gui/document';
-import { boundsOfLayer, ensureReaderHooks, parseTextRuns } from './importer.js';
+import { boundsOfLayer, ensureReaderHooks, normalizePixels, projectPsdText } from './importer.js';
 
 // Numeric dictionaries in document EngineData (Txt2), distinct from per-layer TySh.
 // Only interpret fields checked below. Keep the original bytes for all other fields.
@@ -20,12 +21,12 @@ interface LayoutNode {
   6?: LayoutNode[];
   10?: number;
   5?: number[];
-  21?: { 0: number[]; 1?: number[]; 2?: number[] };
+  21?: { 0: number[]; 1?: number[]; 2?: number[]; 5?: number };
 }
 interface NativeLayout {
   98: { 0: number };
   0: {
-    1: { 0: { 0: { 0: { 0: string; 4?: number[] } } }[] };
+    1: { 0: { 0: { 0: { 0: string; 4?: number[]; 5?: string } } }[] };
     5?: { 0: { 0: { 6?: CharacterStyle } }[] };
     8: { 0: unknown[] };
   };
@@ -72,8 +73,12 @@ function glyphLines(roots: LayoutNode[], index: number) {
       check(line && Array.isArray(ids), 'Unknown Txt2 glyph layout at ' + index);
       const xs = node[21]?.[1], ys = node[21]?.[2];
       if (xs !== undefined || ys !== undefined) {
-        check(Array.isArray(xs) && xs.length === ids.length + 1 && xs.every(Number.isFinite) &&
-          Array.isArray(ys) && (ys.length === 1 || ys.length === xs.length) && ys.every(Number.isFinite),
+        // Photoshop uses direction 3 for vertical runs. The advancing axis
+        // contains a final pen position, the other may be a shared baseline.
+        const [advance, baseline] = node[21]?.[5] === 3 ? [ys, xs] : [xs, ys];
+        check(Array.isArray(advance) && advance.length === ids.length + 1 && advance.every(Number.isFinite) &&
+          Array.isArray(baseline) && (baseline.length === 1 || baseline.length === advance.length) &&
+          baseline.every(Number.isFinite),
           'Invalid Txt2 glyph positions at ' + index);
       }
       for (const id of ids) {
@@ -198,7 +203,12 @@ export function inspectPsdTextLayout(psd: Psd) {
     return { rawRef, nativeId: layer.id, name: layer.name, index, frameIndex, text: text.text, transform,
       paragraphs, styles, glyphLines: glyphLines(layout[2], frameIndex) };
   });
-  return { version, fonts, layers: records };
+  const fontInfo = raw[0][1][0].map(record => {
+    const face = record[0][0];
+    return { name: face[0], version: typeof face[5] === 'string' ? face[5] : undefined,
+      axes: Array.isArray(face[4]) ? face[4].map(v => v / 65536) : undefined };
+  });
+  return { version, fonts, fontInfo, layers: records };
 }
 
 // ag-psd writes the complete paragraph defaults into TySh, while Photoshop files may
@@ -254,7 +264,58 @@ function readLayoutDocument(bytes: Uint8Array, includePixels = false) {
   });
 }
 
-/** Txt2 is document-wide. Write on a separate tree so any failure can fall back to plain TySh. */
+// A Sketch round-trip can carry a text-only PSD with a 1x1 canvas. Do not
+// include source pixels, layer names, masks, history or linked files.
+export async function createTextLayoutCache(document: UddDocument, store?: AssetStore) {
+  const origin = readPsdNativeOrigin(document);
+  if (!origin || !store || document.source.format !== 'psd' || psdDocumentDigest(document) !== origin.documentDigest) return;
+  const bytes = (await store.get(document.source.originalRef))?.bytes;
+  if (!bytes || sha256OfBytes(bytes) !== origin.sourceSha256) return;
+  try {
+    const original = readLayoutDocument(bytes);
+    if (!original.engineData || original.engineData.length > 12 * 1024 * 1024) return;
+    const report = inspectPsdTextLayout(original);
+    const layers = [...textLayers(original).values()];
+    if (layers.length > 2048 || layers.some(l => l.text?.substitutesUsed || !l.id)) return;
+    const resolutionInfo = original.imageResources?.resolutionInfo;
+    const cache = writePsdUint8Array({
+      width: 1, height: 1, engineData: original.engineData,
+      ...(resolutionInfo ? { imageResources: { resolutionInfo } } : {}),
+      children: layers.map(({ id, text }) => ({ id, name: 'Type', text }))
+    }, { generateThumbnail: false });
+    if (cache.length > 16 * 1024 * 1024) return;
+    const written = inspectPsdTextLayout(readLayoutDocument(cache));
+    const key = (layout: typeof report) => JSON.stringify(layout.layers.map(({ rawRef, name, ...l }) => l));
+    if (key(written) === key(report)) return cache;
+  } catch {
+    // Inconsistent or unsupported layouts use editable Sketch text and previews.
+  }
+}
+
+export async function writeWithSketchLayout(
+  psd: Psd, psb: boolean, document: UddDocument, store: AssetStore | undefined, targets: Map<Layer, UddTextNode>
+) {
+  const cache = document.extensions?.psdTextCache as { sha?: string; projection?: string } | undefined;
+  check(document.source.format === 'sketch' && cache && typeof cache.sha === 'string' &&
+    cache.projection === sha256OfText(JSON.stringify([document.pages, document.assets.images])), 'Sketch text layout changed');
+  const bytes = (await store?.get(cache.sha))?.bytes;
+  check(bytes && bytes.length <= 16 * 1024 * 1024 && sha256OfBytes(bytes) === cache.sha, 'Missing Sketch text layout');
+  const original = readLayoutDocument(bytes);
+  check(original.width === 1 && original.height === 1 && original.children?.length === targets.size,
+    'Inconsistent Sketch text layout');
+  inspectPsdTextLayout(original);
+  const bindings = new Map<Layer, Layer>();
+  for (const [target, node] of targets) {
+    const native = original.children[bindings.size];
+    check(native?.text && !native.text.substitutesUsed && !native.children &&
+      native.text.text === target.text?.text && target.imageData && node.text.preview &&
+      node.text.preview.signature === textPreviewSignature(node.text.runs, node.frame, node.transform?.rotation),
+      'Sketch text or preview mismatch on ' + node.id);
+    bindings.set(target, { ...target, text: native.text });
+  }
+  return writeBoundLayout(psd, psb, original, bindings);
+}
+
 export async function writeWithNativeLayout(
   psd: Psd, psb: boolean, document: UddDocument, store: AssetStore | undefined, targets: Map<Layer, UddTextNode>
 ) {
@@ -263,7 +324,8 @@ export async function writeWithNativeLayout(
   const bytes = (await store?.get(source.originalRef))?.bytes;
   check(bytes && sha256OfBytes(bytes) === source.sha256, 'Missing or altered source PSD');
   const original = readLayoutDocument(bytes, true);
-  check(original.bitsPerChannel === 8 && original.colorMode === 3, 'Requires an 8-bit RGB source');
+  check(original.bitsPerChannel === psd.bitsPerChannel && original.colorMode === psd.colorMode,
+    'Text color mode or bit depth changed');
   check(original.width === psd.width && original.height === psd.height, 'Canvas dimensions changed');
   inspectPsdTextLayout(original);
   const remaining = textLayers(original);
@@ -280,19 +342,27 @@ export async function writeWithNativeLayout(
     ids.add(layer.id);
     const text = layer.text;
     check(!text.substitutesUsed, 'TySh substitutesUsed for ' + text.style?.font?.name + ' at ' + ref.rawRef);
-    check(text.shapeType === 'point' && text.orientation === 'horizontal' && !text.textPath?.data.type && !text.textOnPath &&
-      (!text.warp || text.warp.style === 'none'), 'Unsupported text shape on ' + node.id);
-    const font = text.style?.font?.name;
-    check(font && target.text?.style?.font?.name === font &&
-      !text.styleRuns?.some(run => run.style.font && run.style.font.name !== font), 'Unsupported font change on ' + node.id);
+    // The original TySh and Txt2 are copied together. Checking the full UDD
+    // projection below covers every run, including mixed fonts without a
+    // common base font. Never infer advanced layout from a plain point layer.
     const [a, b] = text.transform!;
     const angle = Math.atan2(b, a) * 180 / Math.PI;
-    const signature = textPreviewSignature(parseTextRuns(layer), boundsOfLayer(layer), Math.abs(angle) > 1e-4 ? angle : 0);
-    check(!node.transform?.matrix && target.imageData && node.text.preview?.signature === signature &&
-      textPreviewSignature(node.text.runs, node.frame, node.transform?.rotation) === signature &&
+    const { runs, textFrame } = projectPsdText(layer);
+    const signature = textPreviewSignature(runs, textFrame, Math.abs(angle) > 1e-4 ? angle : 0);
+    check(!node.transform?.matrix && textPreviewSignature(node.text.runs, node.frame, node.transform?.rotation) === signature,
+      'Text or transform changed on ' + node.id);
+    const bounds = boundsOfLayer(layer);
+    if ((!bounds.width || !bounds.height) && !layer.imageData?.data.length) {
+      // Only a source with no bitmap can round-trip without a preview. Never
+      // use this path to accept deletion or replacement of an existing one.
+      check(!node.text.preview && !target.imageData, 'Unexpected preview on ' + node.id);
+      bindings.set(target, layer);
+      continue;
+    }
+    check(target.imageData && node.text.preview?.signature === signature &&
       target.left === layer.left && target.top === layer.top && target.right === layer.right && target.bottom === layer.bottom,
       'Text, transform or preview changed on ' + node.id);
-    const pixels = layer.imageData?.data;
+    const pixels = layer.imageData && normalizePixels(layer.imageData);
     const preview = target.imageData.data;
     check(pixels && pixels.length === preview.length, 'Missing source preview on ' + node.id);
     for (let i = 0; i < preview.length; i++) {
@@ -300,9 +370,16 @@ export async function writeWithNativeLayout(
     }
     bindings.set(target, layer);
   }
+  return writeBoundLayout(psd, psb, original, bindings);
+}
+
+function writeBoundLayout(psd: Psd, psb: boolean, original: Psd, bindings: Map<Layer, Layer>) {
   function copy(target: Layer): Layer {
     const sourceLayer = bindings.get(target);
-    if (sourceLayer) return { ...target, text: sourceLayer.text, id: sourceLayer.id };
+    if (sourceLayer) return {
+      ...target, text: sourceLayer.text, id: sourceLayer.id,
+      left: sourceLayer.left, top: sourceLayer.top, right: sourceLayer.right, bottom: sourceLayer.bottom
+    };
     return target.children ? { ...target, children: target.children.map(copy) } : { ...target };
   }
   const resolutionInfo = original.imageResources?.resolutionInfo;
@@ -311,7 +388,7 @@ export async function writeWithNativeLayout(
     ...(resolutionInfo ? { imageResources: { ...psd.imageResources, resolutionInfo } } : {})
   };
   const expected = textLayers(candidate);
-  check(expected.size === targets.size, 'Unexpected output text layers');
+  check(expected.size === bindings.size, 'Unexpected output text layers');
   const output = writePsdUint8Array(candidate, { generateThumbnail: false, psb });
   const written = readLayoutDocument(output);
   const actual = textLayers(written);

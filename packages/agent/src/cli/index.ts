@@ -411,6 +411,36 @@ export function createProgram(io: CliIo = defaultIo): Command {
     });
 
   program
+    .command('photoshop')
+    .description('Use local Windows Photoshop for editable layout or ICC conversion')
+    .option('--layout <file>', 'create editable type from JSON')
+    .option('--input <file>', 'convert a tagged PSD/PSB instead of creating a layout')
+    .option('--profile <name>', 'installed destination ICC profile name')
+    .option('--intent <intent>', 'relative, perceptual, absolute or saturation', 'relative')
+    .option('--no-black-point', 'disable black point compensation')
+    .option('--flatten-proof', 'flatten the private copy before ICC conversion, removing editability')
+    .option('--dither', 'enable dithering during profile conversion')
+    .requiredOption('--output <file>', 'new layered .psd file')
+    .action(async options => {
+      try {
+        if (!!options.input === !!options.layout) throw Error('Specify exactly one of --layout and --input');
+        if (options.flattenProof && !options.profile) throw Error('--flatten-proof requires --profile');
+        const { renderPhotoshop } = await import('../sdk/photoshop.js');
+        const conversion = { profile: options.profile, intent: options.intent,
+          blackPoint: options.blackPoint, dither: !!options.dither, flatten: !!options.flattenProof };
+        const output = options.output;
+        const data = options.layout
+          ? await renderPhotoshop({ output, layout: JSON.parse(await fs.readFile(options.layout, 'utf8')),
+              conversion: options.profile ? conversion : undefined })
+          : await renderPhotoshop({ output, input: options.input, conversion });
+        emit(io, { ok: true, data });
+        process.exitCode = EXIT_OK;
+      } catch (error) {
+        process.exitCode = fail(io, error);
+      }
+    });
+
+  program
     .command('convert')
     .description('convert PSD/PSB, Sketch and Figma bridge JSON via UDD with a structured degradation report')
     .requiredOption('--input <file>', 'input .psd/.psb/.sketch/.figma.json/.cgpkg file')

@@ -9,12 +9,15 @@
 import {
   failResult,
   okResult,
+  sha1OfBytes,
   sha256OfBytes,
+  sha256OfText,
   type CgErrorShape,
   type Result
 } from '@canvas-gui/core/schema';
 import {
   MemoryAssetStore,
+  textPreviewSignature,
   createUddDocument,
   validateUddDocument,
   type AssetStore,
@@ -33,7 +36,8 @@ import {
   type UddUnsupportedFeature,
   type UddVectorPath
 } from '@canvas-gui/document';
-import { formatError, readFormatZip, scanFormatZip, type ImportOptions, type ImportResult } from '@canvas-gui/formats-shared';
+import { formatError, pixelEffects, readFormatZip, scanFormatZip, type ImportOptions, type ImportResult } from '@canvas-gui/formats-shared';
+import { EFFECTS_KEY, PREVIEW_KEY, matchesSketchKey, sketchJsonKey } from './text-preview.js';
 
 export const SKETCH_IMPORTER_ID = '@canvas-gui/formats-sketch';
 export const SKETCH_IMPORTER_VERSION = '0.1.0';
@@ -554,7 +558,13 @@ async function convertLayer(
   const style = asRecord(layer.style);
   const fills = await parseFills(style, ctx, id, frame.width, frame.height);
   const strokes = parseBorders(style);
-  const effects = parseEffects(style);
+  const effects = parseEffects(style) ?? [];
+  const saved = asRecord(asRecord(layer.userInfo)?.[EFFECTS_KEY]);
+  if (nativeClass === 'rectangle' && saved && matchesSketchKey(saved.key, layer, saved.paint)) {
+    const paint = pixelEffects(saved.paint);
+    if (paint?.stroke) effects.push({ type: 'unknown', name: 'psd-stroke', raw: paint.stroke });
+    if (paint?.solidFill) effects.push({ type: 'unknown', name: 'psd-solidFill', raw: paint.solidFill });
+  }
   const cornerRadius = parseCornerRadius(layer, style);
   const layerOpacity = clamp01(asNumber(asRecord(style?.contextSettings)?.opacity, 1));
   const blendMode = sketchBlendModeName(asNumber(asRecord(style?.contextSettings)?.blendMode, 0));
@@ -579,7 +589,7 @@ async function convertLayer(
     ...(blendMode && blendMode !== 'normal' ? { blendMode } : {}),
     ...(fills.length > 0 ? { fills } : {}),
     ...(strokes.length > 0 ? { strokes } : {}),
-    ...(effects ? { effects } : {}),
+    ...(effects.length ? { effects } : {}),
     ...(cornerRadius !== undefined ? { cornerRadius } : {}),
     source,
     extensions: { sketch: { _class: nativeClass } }
@@ -746,7 +756,36 @@ async function convertLayer(
     }
     case 'text': {
       const runs = parseTextRuns(layer);
-      return { ...base, kind: 'text', text: { runs } };
+      const cache = asRecord(asRecord(layer.userInfo)?.[PREVIEW_KEY]);
+      // A text edit invalidates the pixels but can retain the original local
+      // baseline. Never restore the glyph cache on this anchor check alone.
+      const anchor = cache?.pointAnchor;
+      const pointAnchor: [number, number] | undefined = Array.isArray(anchor) && anchor.length === 2 &&
+        anchor.every(v => typeof v === 'number' && Number.isFinite(v) && Math.abs(v) <= 30000) &&
+        cache?.anchorKey === sketchJsonKey([layer.do_objectID, anchor]) ? [anchor[0], anchor[1]] : undefined;
+      const text = { runs, ...(pointAnchor ? { pointAnchor } : {}) };
+      if (cache) {
+        const ref = asString(cache.ref);
+        const dx = asNumber(cache.dx, NaN);
+        const dy = asNumber(cache.dy, NaN);
+        const bytes = ctx.files.get(ref);
+        if (bytes && /^images\/[a-f0-9]{40}$/.test(ref) && Number.isFinite(dx) && Number.isFinite(dy) &&
+            matchesSketchKey(cache.key, layer, ref, dx, dy) && ref === 'images/' + sha1OfBytes(bytes) &&
+            imageMime(ref, bytes) === 'image/png' && imageSizeFromBytes(bytes)) {
+          const asset = await registerSketchImage(ctx, ref, id, frame.width, frame.height);
+          if (asset?.width && asset.height) {
+            const preview = {
+              assetId: asset.id,
+              frame: { x: frame.x + dx, y: frame.y + dy, width: asset.width, height: asset.height },
+              signature: textPreviewSignature(runs, frame, rotation)
+            };
+            return { ...base, kind: 'text', text: { ...text, preview } };
+          }
+        }
+        ctx.degraded.push({ feature: 'text.sketch-preview', strategy: 'omit', nodeId: id,
+          message: 'Changed Sketch text or missing preview asset. Discarded cached pixels.' });
+      }
+      return { ...base, kind: 'text', text };
     }
     case 'bitmap': {
       const imageRef = asString(asRecord(layer.image)?._ref);
@@ -1000,6 +1039,21 @@ export async function importSketch(
     ]);
   }
   doc.pages = pages;
+  doc.assets.images = [...ctx.images.values()];
+  const layout = asRecord(asRecord(documentJson.userInfo)?.['org.canvas-gui.psd-text.v1']);
+  const text = files.get('user/psd-text.bin');
+  const pageBytes = pages.length === 1 ? files.get(pages[0].source?.rawRef ?? '') : undefined;
+  if (layout && text && text.length <= 16 * 1024 * 1024 && pageBytes &&
+      (layout.page === sha256OfBytes(pageBytes) ||
+        layout.page === sketchJsonKey(JSON.parse(new TextDecoder().decode(pageBytes)))) && layout.sha === sha256OfBytes(text)) {
+    const blob = await store.put(text, 'application/octet-stream');
+    doc.extensions = { ...doc.extensions, psdTextCache: {
+      sha: blob.sha256, projection: sha256OfText(JSON.stringify([pages, doc.assets.images]))
+    } };
+  } else if (layout || text) {
+    ctx.degraded.push({ feature: 'text.sketch-layout', strategy: 'omit',
+      message: 'Missing or changed Sketch layout metadata. Ignored cached Photoshop text layout.' });
+  }
   const checkInstances = (node: UddNode): void => {
     if (node.kind === 'instance' && (!node.instance.symbolId || !ctx.components.has(node.instance.symbolId))) {
       ctx.unsupported.push({ feature: 'component.instance', nodeId: node.id, path: node.source?.rawRef,
@@ -1008,7 +1062,6 @@ export async function importSketch(
     for (const child of node.children ?? []) checkInstances(child);
   };
   for (const page of pages) for (const child of page.children) checkInstances(child);
-  doc.assets.images = [...ctx.images.values()];
   doc.components = [...ctx.components.values()];
   doc.compatibility = {
     importer: SKETCH_IMPORTER_ID,
@@ -1018,7 +1071,7 @@ export async function importSketch(
     degraded: ctx.degraded,
     notes: [
       'Structured Sketch import: layers, groups, artboards, text, images, fills, borders, shadows and blur.',
-      'Native .sketch export is not implemented in M1 (planned for M3).'
+      'Sketch export rebuilds supported layers and validates optional PSD text caches.'
     ]
   };
 

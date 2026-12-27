@@ -128,6 +128,8 @@ export interface UddTextStroke {
 }
 
 export interface UddTextStyle {
+  /** OpenType design coordinates, e.g. { wght: 600, wdth: 85 }. */
+  fontVariationSettings?: Record<string, number>;
   fontFamily?: string;
   fontSize?: number;
   fontWeight?: number;
@@ -150,7 +152,24 @@ export interface UddTextRun {
   style?: UddTextStyle;
 }
 
+export interface UddBezierKnot {
+  anchor: [number, number];
+  left: [number, number];
+  right: [number, number];
+}
+
+/** Explicit editable layout. Coordinates are local to the text frame at 72 ppi. */
+export type UddTextLayout =
+  | { type: 'point' | 'vertical' }
+  | { type: 'paragraph'; width: number; height: number }
+  | { type: 'arc'; bend: number }
+  | { type: 'curve'; knots: UddBezierKnot[] };
+
 export interface UddTextData {
+  /** Use the frame origin as the baseline anchor (top left for a paragraph). */
+  layout?: UddTextLayout;
+  /** Original point-text baseline anchor relative to the visible ink frame. */
+  pointAnchor?: [number, number];
   runs: UddTextRun[];
   /** Optional rendered pixels and their absolute page bounds, retained alongside editable text. */
   preview?: { assetId: string; frame: UddFrame; signature: string };

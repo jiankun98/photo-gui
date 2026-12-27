@@ -29,32 +29,47 @@ export interface PsdNativeOrigin {
   /** Ordered raw layer refs and per-layer shallow digests used for native delta patching. */
   layerOrder?: string[];
   layerDigests?: Record<string, string>;
+  pixelDigests?: Record<string, string>;
 }
 
-type OriginInput = Omit<PsdNativeOrigin, 'documentDigest' | 'layerOrder' | 'layerDigests'>;
+type OriginInput = Omit<PsdNativeOrigin, 'documentDigest' | 'layerOrder' | 'layerDigests' | 'pixelDigests'>;
 
 const LAYER_REF = /^layers\/(?:\d+\/children\/)*\d+$/;
 
 export function collectPsdLayerState(document: UddDocument): {
   order: string[];
   digests: Record<string, string>;
+  pixelDigests: Record<string, string>;
   nodes: Record<string, UddNode>;
 } {
   const order: string[] = [];
   const digests: Record<string, string> = {};
+  const pixelDigests: Record<string, string> = {};
   const nodes: Record<string, UddNode> = {};
+  const images = new Map(document.assets.images.map(asset => [asset.id, asset]));
   const visit = (node: UddNode): void => {
     const ref = node.source?.format === 'psd' ? node.source.rawRef : undefined;
     if (ref && LAYER_REF.test(ref)) {
       order.push(ref);
       nodes[ref] = node;
       const { children: _children, ...shallow } = node;
-      digests[ref] = sha256OfText(JSON.stringify(canonicalize(shallow)));
+      // Replacing the asset behind an existing ID must invalidate its channels.
+      const imageId = node.kind === 'image' ? node.image.assetId :
+        node.kind === 'text' ? node.text.preview?.assetId : undefined;
+      const asset = imageId ? images.get(imageId) : undefined;
+      digests[ref] = sha256OfText(JSON.stringify(canonicalize(asset ? [shallow, asset.sha256, asset.width, asset.height] : shallow)));
+      if (asset && node.kind === 'image') {
+        // These fields affect the layer record, never its encoded pixels.
+        const { name, opacity, visible, blendMode, ...content } = shallow;
+        pixelDigests[ref] = sha256OfText(JSON.stringify(canonicalize([
+          content, asset.sha256, asset.width, asset.height
+        ])));
+      }
     }
     for (const child of node.children ?? []) visit(child);
   };
   for (const page of document.pages) for (const child of page.children) visit(child);
-  return { order, digests, nodes };
+  return { order, digests, pixelDigests, nodes };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -105,7 +120,8 @@ export function setPsdNativeOrigin(document: UddDocument, input: OriginInput): P
     ...input,
     documentDigest: psdDocumentDigest(document),
     layerOrder: layerState.order,
-    layerDigests: layerState.digests
+    layerDigests: layerState.digests,
+    pixelDigests: layerState.pixelDigests
   };
   const extensions: Record<string, unknown> = isRecord(document.extensions)
     ? { ...document.extensions }

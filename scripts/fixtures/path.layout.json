@@ -1,0 +1,64 @@
+{
+  "width": 860,
+  "height": 360,
+  "background": "white",
+  "layers": [
+    {
+      "kind": "text",
+      "name": "Bezier",
+      "text": "Typography along a curve",
+      "font": "ArialMT",
+      "size": 38,
+      "x": 0,
+      "y": 0,
+      "color": "172A40",
+      "layout": {
+        "type": "curve",
+        "knots": [
+          {
+            "anchor": [
+              100,
+              215
+            ],
+            "left": [
+              210,
+              215
+            ],
+            "right": [
+              -10,
+              215
+            ]
+          },
+          {
+            "anchor": [
+              400,
+              70
+            ],
+            "left": [
+              510,
+              70
+            ],
+            "right": [
+              290,
+              70
+            ]
+          },
+          {
+            "anchor": [
+              700,
+              215
+            ],
+            "left": [
+              810,
+              215
+            ],
+            "right": [
+              590,
+              215
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

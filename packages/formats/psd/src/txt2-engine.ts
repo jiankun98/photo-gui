@@ -111,13 +111,13 @@ function indexed(items: Dictionary[]): Dictionary {
   return { 0: items.map(item => ({ 0: item })), 1: items.map((_, i) => ({ 0: i })) };
 }
 
-export interface EngineFont { name: string; script: number; type: number; version?: string; weight?: number }
+export interface EngineFont { name: string; script: number; type: number; version?: string; weight?: number; design?: number[] }
 
 // Composition profile observed in Photoshop 2026 on Windows. The masks are
 // shared by the Arial and poster controls; the font list is document-specific.
 export const engineVersion: Dictionary = { 0: 7, 1: 9, 2: 0, 3: 'Photoshop' };
 
-export function encodePointEngine(fonts: EngineFont[], editors: Dictionary[]): string {
+export function encodePointEngine(fonts: EngineFont[], editors: Dictionary[], paths: (Dictionary | undefined)[] = []): string {
   const style = normalStyle(1); // 0 is AdobeInvisFont, 1 is the first actual face
   const paragraph = normalParagraph();
   const moji = ['GyomatsuYakumonoZenkakuOrHankaku', 'Photoshop6MojiKumiSet4', 'Photoshop6MojiKumiSet3', 'Photoshop6MojiKumiSet2',
@@ -136,13 +136,13 @@ export function encodePointEngine(fonts: EngineFont[], editors: Dictionary[]): s
   const resources: Dictionary = {
     1: { 0: fonts.map(font => ({ 0: { 99: '/CoolTypeFont',
       0: { 0: font.name, 1: font.script || undefined, 2: font.type,
-        4: font.weight === undefined ? undefined : [font.weight], 5: font.version } } })) },
+        4: font.design, 5: font.version } } })) },
     2: indexed([{ 0: '' }]),
     3: indexed(moji.map((name, i) => ({ 0: name, 5: { 0: 0, 3: [5, 2, 4, 3, 1, 1, 3, 4, 2][i] } }))),
     4: indexed(kinsoku),
     5: indexed([{ 0: 'Normal RGB', 6: style }, { 0: 'None', 5: 0, 6: {} }]),
     6: indexed([{ 0: 'Normal RGB', 5: paragraph }, { 0: 'Basic Paragraph', 5: { ...paragraph, 32: style, 35: 0 }, 6: 0 }]),
-    8: { 0: editors.map(() => ({ 0: { 2: { 6: coordinates(-1, -1), 11: { 4: -1, 18: -1 } } } })) },
+    8: { 0: editors.map((_, i) => paths[i] ?? ({ 0: { 2: { 6: coordinates(-1, -1), 11: { 4: -1, 18: -1 } } } })) },
     9: indexed(lists.map((name, i) => ({ 0: 'kPredefined' + name + 'ListStyleTag', 6: [8, 7, 1, 2, 3, 4, 5, 6][i] })))
   };
   const profile = {

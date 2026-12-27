@@ -19,9 +19,6 @@ import { COMPILER_VERSION } from '@canvas-gui/core/compile';
 import { compileScene } from '@canvas-gui/core/compile';
 import { sha256OfBytes, type CgErrorShape, type Scene } from '@canvas-gui/core/schema';
 import { projectUddToScene, type UddDegradationRecord, type UddDocument, type UddUnsupportedFeature } from '@canvas-gui/document';
-import { importPsd } from '@canvas-gui/formats-psd';
-import { importSketch } from '@canvas-gui/formats-sketch';
-import { importFigma } from '@canvas-gui/formats-figma';
 
 export type DesignFormat = 'psd' | 'sketch' | 'figma';
 
@@ -158,8 +155,11 @@ export async function loadDesignFile(file: File): Promise<DesignLoadResult> {
     return fail(file.name, 0, 'WEB_DESIGN_FILE_READ_FAILED', `无法读取文件：${(error as Error).message}`);
   }
 
-  const importer =
-    format === 'psd' ? importPsd : format === 'sketch' ? importSketch : importFigma;
+  const importer = format === 'psd'
+    ? (await import('@canvas-gui/formats-psd/importer')).importPsd
+    : format === 'sketch'
+      ? (await import('@canvas-gui/formats-sketch/importer')).importSketch
+      : (await import('@canvas-gui/formats-figma')).importFigma;
   const imported = await importer(bytes, { fileName: file.name });
   if (!imported.ok || !imported.data) {
     return {

@@ -4,9 +4,8 @@
  * Final layer order/structure follows the rebuilt export. For every rebuilt layer
  * slot that maps 1:1 to an unchanged UDD node (by original rawRef + shallow digest),
  * we splice the original raw record bytes and original channel blobs back in.
- * When the rebuilt export carries a document `Txt2`, preserved text layers receive
- * the rebuilt `TySh` so `TextIndex` matches it; when rebuilt has no `Txt2`, original
- * `TySh` stays verbatim and stale global `Txt2` is omitted.
+ * When the rebuilt document changes `Txt2`, copy the rebuilt `TySh` so `TextIndex`
+ * matches it. Keep original text records if the layout is byte-identical or omitted.
  * Global header, color mode data, image resources, global mask section and the
  * original composite bytes are kept verbatim. Any mismatch falls back to rebuild.
  */
@@ -23,7 +22,7 @@ interface InfoBlock {
   end: number; // absolute offset of next block start (includes trailing pad bytes)
   dataStart: number;
   dataLength: number;
-  value?: number; // first uint32 of data for lsct/LyId
+  value?: number; // first uint32 of data for lsct/lyid
 }
 
 interface RawLayerRecord {
@@ -166,7 +165,7 @@ function parseRecordExtra(
     const blocks = parseInfoBlocks(bytes, view, blocksStart, extraEnd);
     if (!blocks) continue;
     const lsct = blocks.find((b) => b.block.key === 'lsct' || b.block.key === 'lsdk')?.block;
-    const lyId = blocks.find((b) => b.block.key === 'LyId')?.block?.value;
+    const lyId = blocks.find((b) => b.block.key === 'lyid')?.block.value;
     return {
       ...(lsct?.value !== undefined ? { sectionType: lsct.value } : {}),
       ...(lyId !== undefined ? { lyId } : {}),
@@ -422,6 +421,7 @@ export interface NativeDeltaResult {
   bytes: Uint8Array;
   preservedLayers: number;
   rewrittenLayers: number;
+  preservedMaskNodeIds: Set<string>;
 }
 
 export async function tryPatchNativeDelta(params: {
@@ -472,23 +472,25 @@ export async function tryPatchNativeDelta(params: {
 
   const selectedRecords: Uint8Array[] = [];
   const selectedChannels: Uint8Array[][] = [];
+  const expectedIds = new Map<string, number>();
+  const sourceLayout = original.tailBlocks.find(b => b.block.key === 'Txt2')?.raw;
+  const outputLayout = rebuilt.tailBlocks.find(b => b.block.key === 'Txt2')?.raw;
+  // Re-serializing TySh can round transforms and drop native attributes, even when
+  // only an unrelated pixel layer moved. Identical Txt2 keeps the same index space.
+  const replaceText = outputLayout !== undefined && (
+    sourceLayout?.length !== outputLayout.length ||
+    !outputLayout.every((byte, i) => byte === sourceLayout[i])
+  );
   const rebuiltTySh = (record: RawLayerRecord): Uint8Array | undefined =>
     record.blocks.find((b) => b.block.key === 'TySh')?.raw;
 
   let preservedLayers = 0;
   let rewrittenLayers = 0;
-  const slotMeta: Array<{
-    selectedIndex: number;
-    preserved: boolean;
-    origRecord?: RawLayerRecord;
-    rebuiltRecord: RawLayerRecord;
-    candRef?: string;
-    rebuiltRef?: string;
-  } | null> = [];
+  const preservedMaskNodeIds = new Set<string>();
   const preservedLyIds = new Set<number>();
   const allOriginalLyIds = new Set<number>();
   for (const rec of original.records) if (rec.lyId !== undefined) allOriginalLyIds.add(rec.lyId);
-  const rewrittenSelections: { selectedIndex: number; rebuiltRecord: RawLayerRecord }[] = [];
+  const rewrittenSelections: { selectedIndex: number; rebuiltRecord: RawLayerRecord; originalId?: number }[] = [];
 
   for (let ri = 0; ri < rebuilt.records.length; ri += 1) {
     const rebuiltRecord = rebuilt.records[ri]!;
@@ -496,7 +498,6 @@ export async function tryPatchNativeDelta(params: {
       // Structural group divider: always take rebuilt's to match rebuilt nesting.
       selectedRecords.push(rebuiltRecord.recordBytes);
       selectedChannels.push(rebuiltRecord.channels);
-      slotMeta.push(null);
       if (rebuiltRecord.lyId !== undefined) {
         rewrittenSelections.push({ selectedIndex: selectedRecords.length - 1, rebuiltRecord });
       }
@@ -506,60 +507,70 @@ export async function tryPatchNativeDelta(params: {
     const candRef = rebuiltRef !== undefined ? rebuiltOriginRefs.get(rebuiltRef) : undefined;
     const origIndex = candRef !== undefined ? original.refToRecord.get(candRef) : undefined;
     const origRecord = origIndex !== undefined ? original.records[origIndex] : undefined;
-    const isUnchangedNode =
+    const uniqueSource =
       candRef !== undefined &&
       origRecord !== undefined &&
-      originDigests[candRef] !== undefined &&
-      current.digests[candRef] === originDigests[candRef] &&
       currentRefCounts.get(candRef) === 1 &&
       rebuiltRefCounts.get(candRef) === 1;
 
     if (
-      isUnchangedNode &&
-      origRecord &&
+      uniqueSource &&
+      originDigests[candRef] !== undefined &&
+      current.digests[candRef] === originDigests[candRef] &&
       (origRecord.sectionType ?? 0) !== 3 &&
       isGroupSection(origRecord.sectionType) === isGroupSection(rebuiltRecord.sectionType)
     ) {
-      const rebuiltHasTxt2 = rebuilt.tailBlocks.some((b) => b.block.key === 'Txt2');
-      const rebuiltTyShBlock = rebuiltHasTxt2 ? rebuiltTySh(rebuiltRecord) : undefined;
-      // Without document Txt2 in output, original TySh (and its TextIndex) can stay verbatim.
+      const rebuiltTyShBlock = replaceText ? rebuiltTySh(rebuiltRecord) : undefined;
       const recordBytes = rebuiltTyShBlock
         ? rebuildRecordBytes(origRecord, { replaceBlockRaw: { key: 'TySh', raw: rebuiltTyShBlock } })
         : origRecord.recordBytes;
       selectedRecords.push(recordBytes);
       selectedChannels.push(origRecord.channels);
-      slotMeta.push({ selectedIndex: selectedRecords.length - 1, preserved: true, origRecord, rebuiltRecord, ...(candRef !== undefined ? { candRef } : {}), ...(rebuiltRef !== undefined ? { rebuiltRef } : {}) });
-      if (origRecord.lyId !== undefined) preservedLyIds.add(origRecord.lyId);
+      const node = current.nodes[candRef];
+      if (node?.masks?.length) preservedMaskNodeIds.add(node.id);
+      if (origRecord.lyId !== undefined) {
+        if (preservedLyIds.has(origRecord.lyId)) return bail('duplicate source lyid');
+        preservedLyIds.add(origRecord.lyId);
+        expectedIds.set(rebuiltRef!, origRecord.lyId);
+      }
       preservedLayers += 1;
     } else {
       selectedRecords.push(rebuiltRecord.recordBytes);
       selectedChannels.push(rebuiltRecord.channels);
-      slotMeta.push({ selectedIndex: selectedRecords.length - 1, preserved: false, rebuiltRecord, ...(candRef !== undefined ? { candRef } : {}), ...(rebuiltRef !== undefined ? { rebuiltRef } : {}) });
-      rewrittenSelections.push({ selectedIndex: selectedRecords.length - 1, rebuiltRecord });
+      rewrittenSelections.push({
+        selectedIndex: selectedRecords.length - 1, rebuiltRecord,
+        ...(uniqueSource && origRecord.lyId !== undefined ? { originalId: origRecord.lyId } : {})
+      });
       rewrittenLayers += 1;
     }
   }
 
-  if (preservedLayers === 0 || rewrittenLayers === 0) {
-    return bail('nothing to merge (no unchanged+changed mix)');
+  if (preservedLayers === 0) return bail('no original layers to preserve');
+  if (rewrittenLayers === 0) {
+    // Deleting the last layer changes only the count. Reparenting can change
+    // paths without changing traversal order. Neither requires a new record.
+    const structureChanged = original.refsInOrder.length !== rebuilt.refsInOrder.length ||
+      rebuilt.refsInOrder.some(ref => rebuiltOriginRefs.get(ref) !== ref);
+    if (!structureChanged) return bail('no layer edits or structural changes');
   }
 
-  // Ensure rewritten layers do not collide on LyId with preserved original layers.
+  // Keep IDs of uniquely matched edits. Reserve even removed IDs so a new
+  // layer cannot inherit a reference from an original resource or layer comp.
   const usedLyIds = new Set(preservedLyIds);
-  let nextLyId = Math.max(0, ...allOriginalLyIds) + 1;
-  for (const { selectedIndex, rebuiltRecord } of rewrittenSelections) {
-    if (rebuiltRecord.lyId !== undefined && !usedLyIds.has(rebuiltRecord.lyId)) {
-      usedLyIds.add(rebuiltRecord.lyId);
-      continue;
+  let nextLyId = 1;
+  for (const { selectedIndex, rebuiltRecord, originalId } of rewrittenSelections) {
+    let id = originalId;
+    if (!id || usedLyIds.has(id)) {
+      while (allOriginalLyIds.has(nextLyId) || usedLyIds.has(nextLyId)) nextLyId++;
+      id = nextLyId++;
     }
-    while (usedLyIds.has(nextLyId)) nextLyId += 1;
-    const idBytes = new Uint8Array(4);
-    new DataView(idBytes.buffer).setUint32(0, nextLyId, false);
+    usedLyIds.add(id);
+    const ref = rebuilt.recordToRef[selectedIndex];
+    if (ref !== undefined) expectedIds.set(ref, id);
+    if (id === rebuiltRecord.lyId) continue;
     selectedRecords[selectedIndex] = rebuildRecordBytes(rebuiltRecord, {
-      upsertDataBlock: { key: 'LyId', data: idBytes }
+      upsertDataBlock: { key: 'lyid', data: u32(id) }
     });
-    usedLyIds.add(nextLyId);
-    nextLyId += 1;
   }
 
   const assemble = (records: Uint8Array[], tail: Uint8Array): Uint8Array => {
@@ -589,6 +600,17 @@ export async function tryPatchNativeDelta(params: {
   const defaultTail = rebuildTail(original, rebuilt);
   if (!defaultTail) return bail('tail rebuild failed');
 
+  function checkLayerIds(layers: Layer[], prefix: string): number {
+    let matched = 0;
+    for (const [index, layer] of layers.entries()) {
+      const ref = prefix + '/' + index;
+      const id = expectedIds.get(ref);
+      if (id !== undefined && layer.id === id) matched++;
+      if (layer.children) matched += checkLayerIds(layer.children, ref + '/children');
+    }
+    return matched;
+  }
+
   const verify = (bytes: Uint8Array, expectTxt2: boolean): boolean => {
     try {
       const written = readPsd(bytes, {
@@ -599,6 +621,7 @@ export async function tryPatchNativeDelta(params: {
         totalMemoryLimit: 512 * 1024 * 1024
       } as Parameters<typeof readPsd>[1]) as Psd;
       if (countTextLayers(written.children) !== expectedTextCount) return false;
+      if (checkLayerIds(written.children ?? [], 'layers') !== expectedIds.size) return false;
       if (written.engineData) {
         const report = inspectPsdTextLayout(written);
         return expectTxt2 && report.layers.length === expectedTextCount;
@@ -620,17 +643,16 @@ export async function tryPatchNativeDelta(params: {
 
   const rebuiltHasTxt2 = Boolean(rebuiltCheck.engineData);
   const defaultBytes = assemble(selectedRecords, defaultTail);
+  const stats = { preservedLayers, rewrittenLayers, preservedMaskNodeIds };
   if (verify(defaultBytes, rebuiltHasTxt2)) {
-    return { bytes: defaultBytes, preservedLayers, rewrittenLayers };
+    return { bytes: defaultBytes, ...stats };
   }
   // Last resort: plain TySh without stale Txt2.
-  if (!rebuiltHasTxt2 && defaultBytes && verify(defaultBytes, false)) {
-    return { bytes: defaultBytes, preservedLayers, rewrittenLayers };
-  }
+  if (!rebuiltHasTxt2) return bail('self-check failed');
   const noTxt2Tail = rebuildTail(original, rebuilt, null);
   if (noTxt2Tail) {
     const fallbackBytes = assemble(selectedRecords, noTxt2Tail);
-    if (verify(fallbackBytes, false)) return { bytes: fallbackBytes, preservedLayers, rewrittenLayers };
+    if (verify(fallbackBytes, false)) return { bytes: fallbackBytes, ...stats };
   }
   return bail('self-check failed');
 }

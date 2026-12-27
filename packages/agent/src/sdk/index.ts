@@ -22,3 +22,4 @@ export type {
   ConvertOptions,
   ConvertResult
 } from '@canvas-gui/formats-convert';
+export { renderPhotoshop, photoshopLayout, type PhotoshopJob } from './photoshop.js';

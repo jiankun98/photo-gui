@@ -43,6 +43,7 @@ import {
 } from '@canvas-gui/document';
 import {
   decodePngRgba,
+  pixelEffects,
   formatError,
   normalizeSvgPath,
   parseColor,
@@ -51,13 +52,17 @@ import {
   type ExportOptions,
   type ExportResult
 } from '@canvas-gui/formats-shared';
-import { writeWithNativeLayout } from './text-layout.js';
+import { writeWithNativeLayout, writeWithSketchLayout } from './text-layout.js';
 import { resolveFontAssetForStyle, resolveLineHeightPx } from './font-resolve.js';
 import type { Txt2GenerationOptions, UsedTxt2Font } from './generate-text-layout.js';
 import { psdDocumentDigest, readPsdNativeOrigin } from './native-origin.js';
 import { tryPatchNativeDelta } from './native-delta.js';
 import {
   composeLayersRgba,
+  composeHighDepth,
+  editHighDepthLayers,
+  type HighDepthEdits,
+  restoreLayerChannels,
   readOriginalRebuildMeta,
   replaceColorModeDataSection,
   supportsLayeredModeBits
@@ -100,7 +105,9 @@ const PSD_BLEND_MODES = new Set([
 ]);
 
 export interface PsdExportOptions extends ExportOptions {
-  /** Experimental. Reuse validated Txt2 only for unchanged native PSD point text. */
+  /** Synchronous in-place edits keyed by original Photoshop layer ID. Requires native 16/32-bit RGB. */
+  highDepthEdits?: HighDepthEdits;
+  /** Reuse validated Txt2 for unchanged native PSD text. */
   preserveNativeTextLayout?: boolean;
   /** Compose Txt2 from editable point text and font assets. Defaults on unless preserving native layout. */
   generateTextLayout?: boolean;
@@ -129,6 +136,7 @@ export interface PsdExportOptions extends ExportOptions {
 }
 
 interface ExportCtx {
+  regenerateSketchText: boolean;
   textLayers?: Map<Layer, UddTextNode>;
   layerOriginRefs: Map<Layer, string | undefined>;
   document: UddDocument;
@@ -412,6 +420,7 @@ function effectsFromUdd(node: UddNode, ctx: ExportCtx): LayerEffectsInfo | undef
   const innerShadow: Record<string, unknown>[] = [];
   const gradientOverlay: Record<string, unknown>[] = [];
   const stroke: Record<string, unknown>[] = [];
+  let solidFill: LayerEffectsInfo['solidFill'];
   if (node.kind === 'text') {
     const textStyle = node.text.runs[0]?.style;
     if (textStyle?.fillGradient) gradientOverlay.push(gradientOverlayFromUdd(textStyle.fillGradient));
@@ -434,6 +443,16 @@ function effectsFromUdd(node: UddNode, ctx: ExportCtx): LayerEffectsInfo | undef
         })
       );
     } else {
+      if (node.kind === 'image' && effect.type === 'unknown') {
+        if (effect.name === 'psd-stroke') {
+          const native = pixelEffects({ stroke: effect.raw });
+          if (native?.stroke) { stroke.push(...native.stroke); continue; }
+        }
+        if (effect.name === 'psd-solidFill') {
+          solidFill = pixelEffects({ solidFill: effect.raw })?.solidFill;
+          if (solidFill) continue;
+        }
+      }
       const unknownName = effect.type === 'unknown' ? effect.name : effect.type;
       ctx.degraded.push({
         feature: `effect:${unknownName}`,
@@ -443,10 +462,11 @@ function effectsFromUdd(node: UddNode, ctx: ExportCtx): LayerEffectsInfo | undef
       });
     }
   }
-  if (dropShadow.length === 0 && innerShadow.length === 0 && gradientOverlay.length === 0 && stroke.length === 0) {
+  if (!solidFill && dropShadow.length === 0 && innerShadow.length === 0 && gradientOverlay.length === 0 && stroke.length === 0) {
     return undefined;
   }
   return {
+    ...(solidFill ? { solidFill } : {}),
     ...(dropShadow.length > 0 ? { dropShadow: dropShadow as unknown as LayerEffectsInfo['dropShadow'] } : {}),
     ...(innerShadow.length > 0 ? { innerShadow: innerShadow as unknown as LayerEffectsInfo['innerShadow'] } : {}),
     ...(gradientOverlay.length > 0
@@ -1042,6 +1062,10 @@ async function convertNode(
   if (converted) {
     const rawRef = node.source?.format === 'psd' ? node.source.rawRef : undefined;
     ctx.layerOriginRefs.set(converted, rawRef);
+    const nativeId = rawRef && Number(node.source?.nativeId);
+    if (nativeId && Number.isInteger(nativeId) && nativeId > 0 && nativeId <= 0xffffffff) {
+      converted.id = nativeId;
+    }
   }
   return converted;
 }
@@ -1061,7 +1085,21 @@ async function convertNodeInner(
     height: node.frame.height
   };
   const base = nodeLayerBase(node, frame, ctx);
-  if (node.fills?.some((fill) => fill.type === 'image' && fill.enabled !== false)) {
+  // Sketch represents bitmap layers as rectangles with one image pattern.
+  // Reuse the pixel exporter only when the rectangle needs no clipping or border.
+  const fills = node.fills?.filter(fill => fill.enabled !== false);
+  const pattern = fills?.length === 1 && fills[0]?.type === 'image' ? fills[0] : undefined;
+  const squareCorners = Array.isArray(node.cornerRadius)
+    ? node.cornerRadius.every(radius => radius === 0) : !node.cornerRadius;
+  if (node.kind === 'shape' && node.shape.type === 'rectangle' && pattern && pattern.fit !== 'tile' &&
+      squareCorners && !node.strokes?.some(s => s.enabled !== false && s.width > 0)) {
+    ctx.degraded.push({
+      feature: 'fill.image', strategy: 'rasterize',
+      message: 'Rectangle image fill exported as a pixel layer', nodeId: node.id
+    });
+    base.opacity = node.opacity * (pattern.opacity ?? 1);
+    node = { ...node, kind: 'image', image: { assetId: pattern.assetId, fit: pattern.fit } };
+  } else if (fills?.some(fill => fill.type === 'image')) {
     ctx.degraded.push({
       feature: 'fill.image',
       strategy: 'drop',
@@ -1088,6 +1126,10 @@ async function convertNodeInner(
     );
   }
 
+  if (node.kind === 'opaque' && node.source?.format === 'psd' &&
+      node.opaque.nativeClass === 'emptyPixelLayer' && !frame.width && !frame.height) {
+    return base;
+  }
   if (node.kind === 'opaque' || node.kind === 'canvas') {
     ctx.degraded.push({
       feature: node.kind,
@@ -1237,7 +1279,16 @@ async function convertNodeInner(
         }
       }
     }
-    if (!preview) {
+    const regenerate = ctx.regenerateSketchText && !preview && !node.text.layout && !rotation &&
+      !node.transform?.matrix && !/[\r\n]/.test(text) && text.trim().length > 0 && style?.textAlign !== 'justify';
+    const anchor = regenerate && node.text.pointAnchor?.length === 2 &&
+      node.text.pointAnchor.every(v => Number.isFinite(v) && Math.abs(v) <= 30000) ? node.text.pointAnchor : undefined;
+    if (regenerate) {
+      ctx.degraded.push({ feature: 'text.sketch-layout', strategy: 'point',
+        message: anchor ? 'Recomposed a single line with its original point-text anchor.' :
+          'Estimated a point-text baseline from Sketch geometry. Original baseline and shape may differ.',
+        nodeId: node.id });
+    } else if (!preview && !node.text.layout) {
       ctx.degraded.push({
         feature: 'text.raster-preview',
         strategy: 'omit',
@@ -1252,13 +1303,17 @@ async function convertNodeInner(
       name: node.name,
       text: {
         text,
-        transform: textTransform(frame, anchorX, baseline, rotation),
+        transform: node.text.layout ? [1, 0, 0, 1, frame.x, frame.y] :
+          anchor ? [1, 0, 0, 1, frame.x + anchor[0], frame.y + anchor[1]] :
+          textTransform(frame, anchorX, baseline, rotation),
         style: baseStyle,
         ...(styleRuns ? { styleRuns } : {}),
         ...(paragraphStyle ? { paragraphStyle } : {})
       }
     };
-    ctx.textLayers?.set(layer, node);
+    if (node.text.layout) ctx.textLayers ??= new Map();
+    // Use the computed baseline above. Keep the imported UDD and its caches immutable.
+    ctx.textLayers?.set(layer, regenerate ? { ...node, text: { ...node.text, layout: { type: 'point' } } } : node);
     return layer;
   }
 
@@ -1289,9 +1344,11 @@ async function convertNodeInner(
           nodeId: node.id
         });
       }
+      const effects = effectsFromUdd(node, ctx);
       return {
         ...base,
         name: node.name,
+        ...(effects ? { effects } : {}),
         imageData: { width: targetWidth, height: targetHeight, data: resized }
       };
     }
@@ -1491,7 +1548,7 @@ async function tryPreserveOriginal(
   options: PsdExportOptions,
   psb: boolean
 ): Promise<Uint8Array | undefined> {
-  if (options.preserveOriginal === false) return undefined;
+  if (options.preserveOriginal === false || options.highDepthEdits?.size) return undefined;
   if (
     options.generateTextLayout !== undefined ||
     options.preserveNativeTextLayout !== undefined ||
@@ -1622,12 +1679,13 @@ export async function exportPsd(
   const preferNativeByDefault =
     options.preserveNativeTextLayout === undefined &&
     options.generateTextLayout === undefined &&
-    document.source.format === 'psd' &&
-    Boolean(document.source.originalRef);
+    ((document.source.format === 'psd' && Boolean(document.source.originalRef)) ||
+      (document.source.format === 'sketch' && Boolean(document.extensions?.psdTextCache)));
   const generateTextLayout =
     options.generateTextLayout ?? !(options.preserveNativeTextLayout || preferNativeByDefault);
   const useNativeLayout = !generateTextLayout && (options.preserveNativeTextLayout === true || preferNativeByDefault);
   const ctx: ExportCtx = {
+    regenerateSketchText: document.source.format === 'sketch' && options.generateTextLayout === true,
     textLayers: generateTextLayout || useNativeLayout ? new Map() : undefined,
     layerOriginRefs: new Map(),
     document,
@@ -1708,6 +1766,34 @@ export async function exportPsd(
   const keepModeBits = Boolean(originalMeta && supportsLayeredModeBits(originalMeta.colorMode, originalMeta.bitsPerChannel));
   const isDefaultRgb8 = originalMeta && originalMeta.colorMode === 3 && originalMeta.bitsPerChannel === 8;
 
+  // A full rebuild (including a new Txt2 document) also needs stable lyid
+  // blocks so its next import can bind the native text layers unambiguously.
+  const usedIds = new Set<number>();
+  const unassigned: Layer[] = [];
+  function reserveIds(items: Layer[]) {
+    for (const layer of items) {
+      if (layer.id && !usedIds.has(layer.id)) usedIds.add(layer.id);
+      else unassigned.push(layer);
+      if (layer.children) reserveIds(layer.children);
+    }
+  }
+  reserveIds(layers);
+  let nextId = 1;
+  for (const layer of unassigned) {
+    while (usedIds.has(nextId)) nextId++;
+    layer.id = nextId++;
+  }
+  let nativeChannels: Set<string> | undefined;
+  if (keepModeBits && origin && (!isDefaultRgb8 || psb || origin.psb) && options.assets) {
+    const blob = await options.assets.get(document.source.originalRef);
+    if (blob && sha256OfBytes(blob.bytes) === origin.sourceSha256) {
+      try {
+        nativeChannels = restoreLayerChannels(blob.bytes, document, origin, ctx.layerOriginRefs, psb);
+      } catch (error) {
+        degraded.push({ feature: 'pixel.native-channels', strategy: 'rebuild', message: String(error) });
+      }
+    }
+  }
   const psd: Psd = {
     width,
     height,
@@ -1717,6 +1803,15 @@ export async function exportPsd(
     // Photoshop displays the last written layer on top. UDD already uses paint order.
     children: layers
   };
+  const highDepth = psd.colorMode === 3 && (psd.bitsPerChannel === 16 || psd.bitsPerChannel === 32);
+  if (options.highDepthEdits?.size) {
+    try {
+      if (!highDepth || options.compositePng) throw Error('Pixel edits require native 16/32-bit RGB without a composite override');
+      editHighDepthLayers(layers, options.highDepthEdits);
+    } catch (error) {
+      return failResult<ExportResult>([formatError(STAGE, 'PSD_HIGH_DEPTH_EDIT', String(error))], warnings);
+    }
+  }
   if (originalMeta?.imageResources) {
     psd.imageResources = { ...originalMeta.imageResources };
   }
@@ -1727,18 +1822,19 @@ export async function exportPsd(
       message: `Original color mode ${originalMeta.colorMode} / ${originalMeta.bitsPerChannel}-bit cannot be written with layered PSD export; rebuilt as 8-bit RGB`
     });
   } else if (keepModeBits && !isDefaultRgb8) {
-    if ((originalMeta!.bitsPerChannel ?? 8) !== 8) {
+    if ((originalMeta!.bitsPerChannel ?? 8) !== 8 && (!highDepth || options.compositePng ||
+        [...ctx.layerOriginRefs.keys()].some(layer => layer.imageData?.data.BYTES_PER_ELEMENT === 1 && !layer.rawData))) {
       degraded.push({
         feature: 'pixel.bit-depth',
         strategy: 'rgba8-source-rebuild',
-        message: `Full rebuild encodes UDD layers from 8-bit RGBA sources into ${originalMeta!.bitsPerChannel}-bit channels; header bit depth is preserved but changed layers do not retain native ${originalMeta!.bitsPerChannel}-bit precision.`
+        message: `Preserved native channels on ${nativeChannels?.size ?? 0} layers. New or replaced RGBA8 images and explicit PNG previews are promoted to ${originalMeta!.bitsPerChannel} bits.`
       });
     }
     if (originalMeta!.colorMode === 4) {
       degraded.push({
         feature: 'colorMode.cmyk',
         strategy: 'rgba-to-cmyk',
-        message: 'CMYK color mode and bit depth preserved; layer pixels are converted from RGBA without ICC profile proofing.'
+        message: `Preserved native channels on ${nativeChannels?.size ?? 0} layers. Newly rendered CMYK pixels use RGBA conversion without ICC proofing.`
       });
     }
   }
@@ -1753,12 +1849,23 @@ export async function exportPsd(
   }
   if (!psd.imageData) {
     // Compose a real merged preview from the rebuilt layers instead of writing a blank canvas.
-    psd.imageData = { width, height, data: composeLayersRgba(layers, width, height) };
+    try {
+      const data = highDepth ? composeHighDepth(layers, width, height, psd.bitsPerChannel!)
+        : composeLayersRgba(layers, width, height);
+      psd.imageData = { width, height, data };
+    } catch (error) {
+      return failResult<ExportResult>([formatError(STAGE, 'PSD_COMPOSITE_FAILED', String(error))], warnings);
+    }
   }
 
   let bytes: Uint8Array | undefined;
+  const explicitLayout = [...ctx.textLayers?.values() ?? []].some(node => node.text.layout);
   if (ctx.textLayers?.size) {
     try {
+      if (explicitLayout && [...ctx.textLayers.values()].some(n => n.text.layout && n.transform?.rotation))
+        throw Error('Rotated explicit text layout is unsupported');
+      if (explicitLayout && (!generateTextLayout || psd.bitsPerChannel !== 8 || psd.colorMode !== 3 || options.compositePng))
+        throw Error('Explicit text composition requires generation on an RGB8 canvas without a composite override');
       if (generateTextLayout) {
         if (options.preserveNativeTextLayout) throw new Error('Select either generation or preservation');
         const { writeGeneratedLayout } = await import('./generate-text-layout.js');
@@ -1779,7 +1886,8 @@ export async function exportPsd(
         if (!useNativeLayout) throw new Error('Document Txt2 was disabled');
         if (originX || originY) throw new Error('Canvas origin changed');
         try {
-          bytes = await writeWithNativeLayout(psd, psb, document, ctx.store, ctx.textLayers);
+          const writeLayout = document.source.format === 'sketch' ? writeWithSketchLayout : writeWithNativeLayout;
+          bytes = await writeLayout(psd, psb, document, ctx.store, ctx.textLayers);
         } catch (nativeError) {
           if (!preferNativeByDefault || options.preserveNativeTextLayout === true) throw nativeError;
           // Native Txt2 cannot be reused as a whole (e.g. one text layer edited or order changed).
@@ -1815,6 +1923,7 @@ export async function exportPsd(
         }
       }
     } catch (error) {
+      if (explicitLayout) return failResult<ExportResult>([formatError(STAGE, 'PSD_TEXT_COMPOSITION', String(error))], warnings);
       degraded.push({
         feature: generateTextLayout ? 'text.generated-layout' : 'text.native-layout',
         strategy: 'omit',
@@ -1831,10 +1940,12 @@ export async function exportPsd(
   }
 
   let nativeDelta: { preservedLayers: number; rewrittenLayers: number } | undefined;
+  let preservedMaskNodeIds: Set<string> | undefined = nativeChannels;
   let preservedFormat: { bitsPerChannel: number; colorMode: number } | undefined;
   if (
     !psb &&
     origin &&
+    options.preserveOriginal !== false &&
     !options.compositePng &&
     !options.pageId &&
     !options.frameId &&
@@ -1860,6 +1971,7 @@ export async function exportPsd(
       });
       if (patched) {
         bytes = patched.bytes;
+        preservedMaskNodeIds = patched.preservedMaskNodeIds;
         nativeDelta = {
           preservedLayers: patched.preservedLayers,
           rewrittenLayers: patched.rewrittenLayers
@@ -1878,17 +1990,23 @@ export async function exportPsd(
     preservedFormat = { bitsPerChannel: originalMeta.bitsPerChannel, colorMode: originalMeta.colorMode };
   }
 
+  // The provisional rebuild drops masks, but a successful patch restores the
+  // original channels and records for the individual layers it preserved.
+  const finalWarnings = warnings.filter(w =>
+    !(w.code === 'PSD_EXPORT_MASK_DROPPED' && w.nodeId && preservedMaskNodeIds?.has(w.nodeId)));
+  const finalDegraded = degraded.filter(d =>
+    !(d.feature === 'mask.layer' && d.nodeId && preservedMaskNodeIds?.has(d.nodeId)));
   return okResult<ExportResult>(
     {
       bytes,
       fileName,
       mime: psb ? 'image/vnd.adobe.photoshop' : MIME,
-      warnings,
-      degraded: degraded,
+      warnings: finalWarnings,
+      degraded: finalDegraded,
       ...(nativeDelta ? { nativeDelta } : {}),
       ...(preservedFormat ? { preservedFormat } : {})
     },
-    warnings
+    finalWarnings
   );
 }
 

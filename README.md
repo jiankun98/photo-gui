@@ -112,18 +112,24 @@ console.log(project.summary());
 | [formats/shared](packages/formats/shared/README.md) | 格式契约、诊断与共享工具 |
 | [web](packages/web/README.md) | 浏览器查看与轻量编辑 |
 
+## Photoshop 排版与像素编辑
+
+- Node 与浏览器可用 [PSD 独立排版与 ICC 接口](packages/formats/psd/README.md#独立生成复杂文字和转换-icc) 从字体生成可编辑文字，或在保留图层与合并校样之间选择。
+- Windows 桌面端可用 [`cg photoshop`](packages/agent/README.md#photoshop-排版和-icc-转换) 从 JSON 创建可编辑的区域文字、竖排和曲线文字，也可用本机 ICC 配置文件转换 PSD/PSB 副本。
+- [高位深 RGB 编辑接口](packages/formats/psd/README.md#高位深像素编辑)直接访问 16 位整数或 32 位浮点样本，支持线性 HDR 高光。实机复验脚本可生成离线视觉对照页。
+
 ## 开发与验证
 
 ```bash
-pnpm typecheck
-pnpm test
-pnpm web:typecheck
-pnpm web:build
+pnpm install --frozen-lockfile
+pnpm verify
 ```
 
-测试需要本地 `tests/` 目录，渲染测试还需要 Chromium。`tests/`、`examples/` 和 `artifacts/` 由本地保存，不随仓库分发。
+`pnpm verify` 依次运行 TypeScript 构建、Vitest、`pnpm test:psd`、Web 类型检查、生产构建和 `pnpm web:verify`。完整验证需要 Chrome、Edge 或 Chromium，可设置环境变量 `CG_CHROMIUM_EXECUTABLE` 指定可执行文件路径。单跑 `pnpm test` 时缺少浏览器会明确跳过渲染用例，`pnpm web:verify` 缺少浏览器会失败。特定系统字体的用例会标明跳过原因或条件。
 
-要单独验证 PSD 文字导出，在仓库根目录运行以下命令。这三项检查自带内存样本，无需本地 `tests/`、Photoshop 或系统字体。
+测试源码、PNG 辅助函数和自制的 5×7 点阵测试字体 `tests/fixtures/RenderTest.ttf` 随仓库分发。字体只包含测试字串所需字符。私人素材目录 `tests/examples/`、`examples/` 和验证产物 `artifacts/` 保持忽略。
+
+以下四项 PSD 文字检查自带内存样本，无需 Photoshop 或系统字体。复杂分层样本和实机流程见 [PSD 回归说明](packages/formats/psd/README.md#复杂分层样本)。
 
 ```bash
 pnpm build

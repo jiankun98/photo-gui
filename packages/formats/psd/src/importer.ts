@@ -48,6 +48,7 @@ import {
 } from '@canvas-gui/document';
 import {
   encodePngRgba,
+  pixelEffects,
   formatError,
   parseColor,
   type ImportOptions,
@@ -183,7 +184,7 @@ function colorToCss(value: Color | undefined): string | undefined {
   return undefined;
 }
 
-function normalizePixels(pixelData: PixelData): Uint8ClampedArray | undefined {
+export function normalizePixels(pixelData: PixelData): Uint8ClampedArray | undefined {
   const { width, height, data } = pixelData;
   if (!width || !height || width * height * 4 > data.length) return undefined;
   const length = width * height * 4;
@@ -536,6 +537,9 @@ function parseEffectsFromPsd(
   for (const shadowValue of Array.isArray(effects.dropShadow) ? effects.dropShadow : []) shadow(shadowValue, 'shadow');
   for (const shadowValue of Array.isArray(effects.innerShadow) ? effects.innerShadow : []) shadow(shadowValue, 'inner-shadow');
   const unsupportedEffects: string[] = [];
+  if (Array.isArray(effects.solidFill) && effects.solidFill.some(e => e.present !== false && e.enabled !== false)) {
+    unsupportedEffects.push('solidFill');
+  }
   if (effects.outerGlow?.present && effects.outerGlow.enabled !== false) unsupportedEffects.push('outerGlow');
   if (effects.innerGlow?.present && effects.innerGlow.enabled !== false) unsupportedEffects.push('innerGlow');
   if (effects.bevel?.present && effects.bevel.enabled !== false) unsupportedEffects.push('bevel');
@@ -714,6 +718,44 @@ async function layerImageAsset(
   return registerImage(ctx, png, layer.imageData.width, layer.imageData.height, name, source, nodeId);
 }
 
+// Native Txt2 validation must reconstruct the same editable frame even when
+// Photoshop saved an empty raster rectangle for the text layer.
+export function projectPsdText(layer: Layer, textStyleEffects = extractPsdTextStyleEffects(layer.effects)) {
+  const text = layer.text!;
+  const frame = boundsOfLayer(layer);
+  const fontSize = text.style?.fontSize ?? 12;
+  const runs = parseTextRuns(layer).map((run) =>
+    textStyleEffects.fillGradient || textStyleEffects.stroke
+      ? {
+          ...run,
+          style: {
+            ...(run.style ?? {}),
+            ...(textStyleEffects.fillGradient ? { fillGradient: textStyleEffects.fillGradient } : {}),
+            ...(textStyleEffects.stroke ? { stroke: textStyleEffects.stroke } : {})
+          }
+        }
+      : run
+  );
+  let textFrame = frame;
+  if (textFrame.width <= 0 || textFrame.height <= 0) {
+    const lines = text.text.split(/\r?\n/);
+    const longest = Math.max(1, ...lines.map((line) => line.length));
+    const width = Math.max(1, Math.round(longest * fontSize * 0.62));
+    const style = runs[0]?.style;
+    const lineHeight = typeof style?.lineHeight === 'number' ? style.lineHeight : fontSize;
+    const anchorX = text.transform?.[4] ?? frame.x;
+    const baselineY = text.transform?.[5] ?? frame.y;
+    const alignment = style?.textAlign;
+    textFrame = {
+      x: anchorX - (alignment === 'center' ? width / 2 : alignment === 'right' ? width : 0),
+      y: baselineY - (lineHeight - fontSize) / 2 - fontSize * 0.8,
+      width,
+      height: Math.max(1, Math.round(lines.length * fontSize * 1.25))
+    };
+  }
+  return { runs, textFrame };
+}
+
 async function convertLayer(
   ctx: ImportCtx,
   layer: Layer,
@@ -818,35 +860,8 @@ async function convertLayer(
 
   // Text layers take precedence over their raster preview.
   if (layer.text && typeof layer.text.text === 'string') {
-    const fontSize = layer.text.style?.fontSize ?? 12;
-    const runs = parseTextRuns(layer).map((run) =>
-      textStyleEffects.fillGradient || textStyleEffects.stroke
-        ? {
-            ...run,
-            style: {
-              ...(run.style ?? {}),
-              ...(textStyleEffects.fillGradient ? { fillGradient: textStyleEffects.fillGradient } : {}),
-              ...(textStyleEffects.stroke ? { stroke: textStyleEffects.stroke } : {})
-            }
-          }
-        : run
-    );
-    let textFrame = frame;
-    if (textFrame.width <= 0 || textFrame.height <= 0) {
-      const lines = layer.text.text.split(/\r?\n/);
-      const longest = Math.max(1, ...lines.map((line) => line.length));
-      const width = Math.max(1, Math.round(longest * fontSize * 0.62));
-      const style = runs[0]?.style;
-      const lineHeight = typeof style?.lineHeight === 'number' ? style.lineHeight : fontSize;
-      const anchorX = layer.text.transform?.[4] ?? frame.x;
-      const baselineY = layer.text.transform?.[5] ?? frame.y;
-      const alignment = style?.textAlign;
-      textFrame = {
-        x: anchorX - (alignment === 'center' ? width / 2 : alignment === 'right' ? width : 0),
-        y: baselineY - (lineHeight - fontSize) / 2 - fontSize * 0.8,
-        width,
-        height: Math.max(1, Math.round(lines.length * fontSize * 1.25))
-      };
+    const { runs, textFrame } = projectPsdText(layer, textStyleEffects);
+    if (frame.width <= 0 || frame.height <= 0) {
       ctx.degraded.push({
         feature: 'text.bounds',
         strategy: 'estimate-from-font-size',
@@ -873,6 +888,10 @@ async function convertLayer(
         }
       }
     }
+    const pointAnchor: [number, number] | undefined = layer.text.shapeType === 'point' &&
+      layer.text.orientation !== 'vertical' && (!layer.text.warp || layer.text.warp.style === 'none') &&
+      transform?.length === 6 && transform.slice(0, 4).every((v, i) => v === (i % 3 ? 0 : 1))
+      ? [transform[4] - textFrame.x, transform[5] - textFrame.y] : undefined;
     const preview = frame.width > 0 && frame.height > 0
       ? await layerImageAsset(ctx, layer, name, `psd:${rawRef}:text-preview`, id)
       : undefined;
@@ -881,7 +900,7 @@ async function convertLayer(
       kind: 'text',
       frame: textFrame,
       ...(rotation ? { transform: { rotation } } : {}),
-      text: { runs, ...(preview ? { preview: { assetId: preview.id, frame,
+      text: { runs, ...(pointAnchor ? { pointAnchor } : {}), ...(preview ? { preview: { assetId: preview.id, frame,
         signature: textPreviewSignature(runs, textFrame, rotation) } } : {}) }
     };
   }
@@ -945,6 +964,14 @@ async function convertLayer(
   // Pixel layers (and text/shape raster previews that had no vector/text data).
   const asset = await layerImageAsset(ctx, layer, name, `psd:${rawRef}`, id);
   if (asset) {
+    const native = pixelEffects(layer.effects);
+    if (native) {
+      for (const effect of effects ?? []) {
+        if (effect.type !== 'unknown') continue;
+        if (effect.name === 'psd-stroke' && native.stroke) effect.raw = native.stroke;
+        if (effect.name === 'psd-solidFill' && native.solidFill) effect.raw = native.solidFill;
+      }
+    }
     return {
       ...common,
       kind: 'image',
@@ -957,6 +984,17 @@ async function convertLayer(
       ...common,
       kind: 'opaque',
       opaque: { reason: 'Section divider without children', rawRef, nativeClass: 'sectionDivider' }
+    };
+  }
+
+  // A zero-sized raster is a real layer in Photoshop. Dropping it shifts
+  // every subsequent native reference, including editable text layers.
+  if (!frame.width && !frame.height && !layer.placedLayer && !layer.vectorFill &&
+      !layer.vectorMask && !layer.mask && !layer.realMask && !layer.effects) {
+    return {
+      ...common,
+      kind: 'opaque',
+      opaque: { reason: 'Empty pixel layer', rawRef, nativeClass: 'emptyPixelLayer' }
     };
   }
 
@@ -1209,7 +1247,7 @@ export const psdImporter = {
     notes: [
       'Pure Web/Worker parsing via ag-psd (MIT) with useImageData; no canvas dependency for decoding.',
       'PSD/PSB export is available via exportPsd; text, images, vector fills/masks and shadows are mapped with degradation reports.',
-      'Large-file memory limits and Photoshop real-app verification remain pending.'
+      'Validate large documents against the configured pixel and memory limits.'
     ]
   },
   detect: detectPsd,

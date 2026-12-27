@@ -93,6 +93,8 @@ const report = inspectPsdTextLayout(psd);
 assert.equal(report.version, 13);
 assert.deepEqual(report.fonts, ['AdobeInvisFont', 'TestFour', 'TestTwelve']);
 assert.deepEqual(report.layers.map(l => l.index), [0, 1, 2]);
+assert.ok(report.layers.every(l => l.nativeId > 0));
+assert.equal(new Set(report.layers.map(l => l.nativeId)).size, 3);
 assert.deepEqual(report.layers.map(l => l.glyphLines), [[[4, 6, 1]], [[5, 7, 2]], [[2, 5, 3, 1], [6, 1]]]);
 assert.equal(report.layers[1].transform[1], 1);
 assert.equal(report.layers[2].text, '(\\)\n中');
@@ -208,6 +210,36 @@ async function variable(extra, weights, text = 'A A') {
   assert.equal(read(normal.bytes).engineData, undefined);
   return { generated, normal };
 }
+// Joint axis support. A region contributes 80 units at its peak and 20 at
+// half the normalized distance along both wght and wdth.
+const twoAxes = Buffer.concat([u16(1, 0, 16, 2, 2, 20, 0, 12), fvar.subarray(16), Buffer.from('wdth'),
+  u32(50 << 16, 100 << 16, 150 << 16), u16(0, 257)]);
+const twoDeltas = Buffer.concat([u32(65536, 20, 0, 0, 0), u16(1), u32(12), u16(1), u32(28),
+  u16(2, 1, 0, 16384, 16384, -16384, -16384, 0), u16(8, 1, 1, 0), u16(0, 0, 0, 0, 80, 0, 0, 0)]);
+{
+  const { readPointFont } = await import('../packages/formats/psd/dist/point-font.js');
+  const face = readPointFont(font('TwoAxes', 4, { fvar: twoAxes, HVAR: twoDeltas }));
+  const narrow = face.instance(500, { wdth: 75 });
+  assert.deepEqual(narrow.design, [500 * 65536, 75 * 65536]);
+  assert.equal(narrow.glyph(65).advance, Math.round(0.62 * 65536) / 65536);
+  assert.equal(face.instance(500, { wdth: 100 }).glyph(65).advance, advance / 20);
+  assert.throws(() => face.instance(500, { wdth: 200 }), /range/);
+  assert.throws(() => face.instance(500, { opsz: 14 }), /axes/);
+}
+{
+  const rich = structuredClone(document);
+  rich.pages[0].children[0].children[0].text.runs = [
+    { text: 'A', style: { fontFamily: 'a', fontSize: 18, color: '#ff0000' } },
+    { text: '中\nA', style: { fontFamily: 'b', fontSize: 26, letterSpacing: 1.3 } },
+    { text: 'A', style: { fontFamily: 'a', fontSize: 16, textDecoration: 'underline' } }
+  ];
+  const bytes = (await write(rich)).bytes;
+  const layer = inspectPsdTextLayout(read(bytes)).layers[0];
+  assert.deepEqual(layer.styles.map(s => [s.font, s.fontSize, s.length, s.tracking]),
+    [['TestFour', 18, 1, 0], ['TestTwelve', 26, 3, 50], ['TestFour', 16, 2, 0]]);
+  assert.deepEqual(layer.glyphLines.map(line => line.length), [3, 3]);
+  assert.deepEqual(layer.paragraphs, [3, 3]);
+}
 const { generated, normal } = await variable({ fvar, avar, HVAR }, [undefined, 600, 900, 600]);
 const weighted = read(generated.bytes);
 assert.deepEqual(inspectPsdTextLayout(weighted).layers.map(l => l.styles[0].designCoordinates),
@@ -226,7 +258,24 @@ const run = vr[1][1][1][1][2][0][6][0][6][0][6][0][6][0][6][0][6][0];
 assert.deepEqual(run[22][0], [114, 4]);
 assert.ok(Math.abs(run[21][1][1] - 13.7) < 0.0002);
 assert.ok(Math.abs(run[21][1][2] - 19.56) < 0.0004);
+// Explicit HVAR map: space -> outer 0 row 1, A -> outer 1 row 0.
+// A is beyond the end of the map and uses its last entry.
+function mappedHvar(format, last = 2) {
+  const store = Buffer.concat([
+    u16(1), u32(16), u16(2), u32(26, 38), u16(1, 1, 0, 16384, 16384),
+    u16(2, 1, 1, 0, 0, -16), u16(1, 1, 1, 0, 80)
+  ]);
+  const map = format === 0 ? Buffer.from([0, 0, 0, 3, 0, 1, last])
+    : Buffer.concat([Buffer.from([1, 0x10]), u32(3), u16(0, 1, last)]);
+  return Buffer.concat([u32(65536, 20, 20 + store.length, 0, 0), store, map]);
+}
+for (const format of [0, 1]) {
+  const mapped = await variable({ fvar, avar, HVAR: mappedHvar(format) }, [undefined, 600, 900, 600]);
+  assert.deepEqual(mapped.generated.bytes, generated.bytes);
+}
 for (const [tables, weight] of [
+  [{ fvar, HVAR: mappedHvar(0, 3) }, 600], [{ fvar, HVAR: mappedHvar(1, 4) }, 600],
+  [{ fvar, HVAR: mappedHvar(0).subarray(0, -1) }, 600],
   [{ fvar, avar, HVAR }, 901], [{ fvar }, 600], [{ fvar, avar, HVAR: HVAR.subarray(0, -1) }, 600],
   [{ fvar, avar: avar.subarray(0, -2), HVAR }, 600], [{ fvar: fvar.subarray(0, 18) }, 600]
 ]) {
@@ -276,6 +325,14 @@ for (const [i, bottom, h, p] of [[0, 400, 750, 200], [1, 386, 757, 186]]) {
 }
 const withoutDigits = await variable(cjk, [600], '0一');
 assert.deepEqual(inspectPsdTextLayout(read(withoutDigits.generated.bytes)).layers[0].glyphLines, [[3, 6, 2]]);
+// Add kana coverage to the in-memory face. Both ASCII and kana contexts
+// use the same face instance, so a cached Latin digit must not leak across runs.
+const kanaMap = [...cjkCodes.slice(0, 4), 0x304b, 0x30ab, 0x4e00];
+const kanaCmap = Buffer.concat([u16(0, 1, 3, 10), u32(12, 12 << 16, 16 + 12 * kanaMap.length, 0, kanaMap.length,
+  ...kanaMap.flatMap((cp, i) => [cp, cp, Math.min(i + 2, 6)]))]);
+const kanaMix = await variable({ ...cjk, cmap: kanaCmap, GSUB }, [600], 'h0 カ 0 h0\n0 か\n0');
+assert.deepEqual(inspectPsdTextLayout(read(kanaMix.generated.bytes)).layers[0].glyphLines,
+  [[4, 7, 2, 6, 2, 3, 2, 4, 7, 2], [3, 2, 6, 2], [7, 2]]);
 // Format 1 uses a signed glyph delta and a flat coverage list. An unrelated
 // feature with the same lookup must not be enabled by accident.
 const deltaSub = Buffer.concat([GSUB.subarray(0, 56), u16(1, 6, 4, 1, 1, 3)]);

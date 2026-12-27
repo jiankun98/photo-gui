@@ -6,7 +6,6 @@
  * so the read-only viewer never runs package code.
  */
 
-import { snapdom } from '@zumer/snapdom';
 import { compileScene } from '@canvas-gui/core/compile';
 import { readPngSize } from '@canvas-gui/core/package/browser';
 import type { PackageContents } from '@canvas-gui/core/package/browser';
@@ -55,6 +54,7 @@ export async function renderSceneToPng(
   contents: PackageContents,
   options: RenderPngOptions = {}
 ): Promise<RenderPngResult> {
+  const { snapdom } = await import('@zumer/snapdom');
   const compiledHtml = compileSceneForBrowser(contents);
 
   const skipped: string[] = [];
@@ -72,15 +72,18 @@ export async function renderSceneToPng(
   sandbox.style.pointerEvents = 'none';
   sandbox.appendChild(stage.host);
   document.body.appendChild(sandbox);
+  const fontUrls: string[] = [];
 
   try {
     await stage.ready;
 
     const localFonts = (contents.scene.assets?.fonts ?? []).map((font) => {
       const data = contents.files.get(font.path);
+      const src = data ? blobUrl(data, font.mime) : '';
+      if (src) fontUrls.push(src);
       return {
         family: `CG Font ${font.id}`,
-        src: data ? blobUrl(data, font.mime) : '',
+        src,
         weight: String(font.weight),
         style: font.style
       };
@@ -109,6 +112,7 @@ export async function renderSceneToPng(
 
     return { png, width: stage.width, height: stage.height, skippedCanvasNodeIds: skipped, compiledHtml };
   } finally {
+    for (const url of fontUrls) URL.revokeObjectURL(url);
     sandbox.remove();
     stage.dispose();
   }

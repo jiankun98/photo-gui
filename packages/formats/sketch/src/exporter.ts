@@ -10,11 +10,13 @@ import {
   failResult,
   okResult,
   sha1OfBytes,
+  sha256OfBytes,
   sha256OfText,
   type CgErrorShape,
   type Result
 } from '@canvas-gui/core/schema';
 import {
+  textPreviewSignature,
   validateUddDocument,
   type AssetStore,
   type UddDegradationRecord,
@@ -30,11 +32,14 @@ import {
   formatError,
   parseColor,
   normalizeSvgPath,
+  pixelEffects,
   writeFormatZip,
   type Diagnostic,
   type ExportOptions,
   type ExportResult
 } from '@canvas-gui/formats-shared';
+
+import { EFFECTS_KEY, PREVIEW_KEY, sketchJsonKey, sketchPreviewKey } from './text-preview.js';
 
 export const SKETCH_EXPORTER_ID = '@canvas-gui/formats-sketch';
 export const SKETCH_EXPORTER_VERSION = '0.1.0';
@@ -278,7 +283,25 @@ function sketchBlendModeCode(node: UddNode, ctx: ExportCtx): number {
   return 0;
 }
 
+function nativePaint(node: UddNode) {
+  if (node.kind !== 'image' && !(node.kind === 'shape' && node.shape.type === 'rectangle')) return;
+  const raw: Record<string, unknown> = {};
+  for (const effect of node.effects ?? []) {
+    if (effect.type !== 'unknown' || effect.enabled === false) continue;
+    if (effect.name === 'psd-solidFill') raw.solidFill = effect.raw;
+    if (effect.name === 'psd-stroke') raw.stroke = effect.raw;
+  }
+  return pixelEffects(raw);
+}
+
+function attachPaint(layer: Record<string, unknown>, node: UddNode) {
+  const paint = nativePaint(node);
+  if (paint) layer.userInfo = { [EFFECTS_KEY]: { paint, key: sketchPreviewKey(layer, paint) } };
+  return layer;
+}
+
 async function buildStyle(node: UddNode, ctx: ExportCtx): Promise<Record<string, unknown>> {
+  const paint = nativePaint(node);
   const fills = await mapFills(node.fills, node, ctx);
   const borders = mapBorders(node.strokes, ctx, node.id);
   const shadows: Record<string, unknown>[] = [];
@@ -315,10 +338,13 @@ async function buildStyle(node: UddNode, ctx: ExportCtx): Promise<Record<string,
       };
     } else {
       const unknownName = effect.type === 'unknown' ? effect.name : effect.type;
+      const keep = (unknownName === 'psd-stroke' && paint?.stroke) ||
+        (unknownName === 'psd-solidFill' && paint?.solidFill);
       ctx.degraded.push({
         feature: `effect:${unknownName}`,
-        strategy: 'drop',
-        message: `Unknown effect "${unknownName}" was not exported to Sketch`,
+        strategy: keep ? 'metadata-only' : 'drop',
+        message: keep ? `Effect "${unknownName}" retained for PSD round-trip, not rendered in Sketch`
+          : `Unknown effect "${unknownName}" was not exported to Sketch`,
         nodeId: node.id
       });
     }
@@ -777,13 +803,13 @@ async function convertNode(
         });
       }
       const radius = radiusValue(node);
-      return baseLayer(node, frame, ctx, {
+      return attachPaint(await baseLayer(node, frame, ctx, {
         _class: 'rectangle',
         edited: false,
         isClosed: true,
         fixedRadius: radius,
         points: rectanglePoints(radius)
-      });
+      }), node);
     }
     if (node.shape.type === 'ellipse') {
       return baseLayer(node, frame, ctx, {
@@ -904,7 +930,7 @@ async function convertNode(
       });
       location += length;
     }
-    return baseLayer(node, frame, ctx, {
+    const layer = await baseLayer(node, frame, ctx, {
       _class: 'text',
       textBehaviour: 1,
       lineSpacingBehaviour: 2,
@@ -917,6 +943,21 @@ async function convertNode(
         attributes
       }
     });
+    const preview = node.text.preview;
+    if (preview && ctx.store && preview.signature === textPreviewSignature(runs, node.frame, node.transform?.rotation)) {
+      const asset = ctx.document.assets.images.find(image => image.id === preview.assetId);
+      const stored = asset?.mime === 'image/png' && await ctx.store.get(asset.sha256);
+      if (stored) {
+        const ref = 'images/' + sha1OfBytes(stored.bytes);
+        ctx.files.set(ref, stored.bytes);
+        const dx = preview.frame.x - node.frame.x;
+        const dy = preview.frame.y - node.frame.y;
+        const pointAnchor = node.text.pointAnchor;
+        const anchor = pointAnchor && { pointAnchor, anchorKey: sketchJsonKey([layer.do_objectID, pointAnchor]) };
+        layer.userInfo = { [PREVIEW_KEY]: { ref, dx, dy, ...anchor, key: sketchPreviewKey(layer, ref, dx, dy) } };
+      }
+    }
+    return layer;
   }
 
   if (node.kind === 'image') {
@@ -950,7 +991,7 @@ async function convertNode(
         patternTileScale: 1
       }
     ];
-    return layer;
+    return attachPaint(layer, node);
   }
 
   return undefined;
@@ -958,7 +999,7 @@ async function convertNode(
 
 export async function exportSketch(
   document: UddDocument,
-  options: ExportOptions = {}
+  options: ExportOptions & { psdText?: Uint8Array } = {}
 ): Promise<Result<ExportResult>> {
   const validation = validateUddDocument(document);
   if (!validation.ok) return failResult<ExportResult>(validation.errors, validation.warnings);
@@ -1045,8 +1086,13 @@ export async function exportSketch(
     pagesAndArtboards[pageId] = { name: page.name, artboards };
   }
 
+  const text = options.psdText;
+  const pageBytes = pageFiles.size === 1 ? [...pageFiles.values()][0] : undefined;
+  const layout = text && pageBytes ? { sha: sha256OfBytes(text), page: sketchJsonKey(JSON.parse(new TextDecoder().decode(pageBytes))) } : undefined;
+  if (layout && text) ctx.files.set('user/psd-text.bin', text);
   const documentJson = {
     _class: 'document',
+    ...(layout ? { userInfo: { 'org.canvas-gui.psd-text.v1': layout } } : {}),
     do_objectID: sketchUuid(`document:${document.source.sha256}`),
     colorSpace: 1,
     currentPageIndex: 0,

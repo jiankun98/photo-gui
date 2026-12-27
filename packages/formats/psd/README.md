@@ -31,14 +31,48 @@ console.log(exported.data.bytes, exported.data.degraded);
 导入的 **PSD v1 8 位 RGB** 文档在画布尺寸不变时，重建导出会尝试做原生差分补丁（不再要求图层结构或文字完全不变）：
 
 - **未修改层**（以原始 `source.rawRef` 唯一匹配且 UDD 浅层字段摘要不变为准）的原始图层记录和通道数据（包括 UDD 不表达的栅格蒙版、剪贴标记、外发光等图层效果）逐字节保留。图层新增、删除、重排或跨组移动不影响其他未修改层的保留；
-- **修改/新增层**使用重建后的图层记录与通道。`LyId` 会与保留层自动去重（包括克隆节点残留相同 `rawRef` 的情况）；
-- **文字层与 Txt2**：未改文字层在输出含重建 `Txt2` 时保留原记录与像素预览并复用重建的 `TySh` 以匹配 `TextIndex`；输出不含 `Txt2` 时连原始 `TySh` 也逐字节保留。全局 `Txt2` 取自重建结果（通过回读一致性校验）；重建无法生成 `Txt2`（例如无字体二进制）时**移除陈旧 `Txt2`** 而不是留下错误索引；
+- **只调整结构**时，删除、重排和跨组移动可以返回 `nativeDelta.rewrittenLayers === 0`。导出器按输出层数和原始路径识别结构变化。显式指定 `preserveOriginal: false` 会跳过直通和差分，执行完整重建；
+- **修改/新增层**使用重建后的图层记录与通道。原始蒙版随未改层保留，重写的图层仍可能报告 `mask.layer` 降级。重复 `rawRef` 不会重复拼接原始图层记录。差分按 `lyid` 读取原 ID，唯一匹配的修改层保留原 ID，新增和来源重复的层使用新 ID，避免与保留层或已删除层冲突。完整重建也会给所有导出层分配唯一 ID；
+- **文字层与 Txt2**。未修改文字层在全局 `Txt2` 逐字节相同或输出省略该块时保留原始 `TySh` 和像素通道。全局排版改变时复用重建的 `TySh`，使 `TextIndex` 对应新排版。无法生成排版时移除失效的 `Txt2`。
 - 原始文件头、图像资源、色彩模式数据、全局蒙版/附加块和原始合成图字节保持原样。合成图字节保留意味着外部缩略图可能滞后；已用 Photoshop 2026 验证其打开后按图层实际渲染，渲染结果与原生修改参考图一致；
 - 补丁写回前会用 `readPsd` 回读并校验 `inspectPsdTextLayout`，不匹配时自动回退完整重建。结果带 `nativeDelta: { preservedLayers, rewrittenLayers }`。
 
 **文字警告注意（Photoshop 2026 实测）**：PS 2026 在文档缺少 `Txt2` 时会对所有可编辑文字层给出 `textWarningLevel`/`oldText` 标记（图层仍可编辑，字符串不丢）。若提供字体资产（例如 `assets` 中有对应字体文件），原生 `Txt2` 不能整份复用时导出器会自动改用 `writeGeneratedLayout` 重新生成覆盖全部文字层的 Txt2（报告中记录 `text.native-layout` / `regenerate-txt2`），此时文字修改/重排差分件在 PS 首开与另存重开均为 0 警告。无字体字节时未改文字层虽已逐字节保留原生排版块，但仍受 PS 的全局无 Txt2 警告策略影响，可在 PS 中执行“文字 → 更新所有文字图层”。
 
-离线验证运行 `node scripts/verify-psd-native-delta.mjs` 和 `node scripts/verify-psd-p0.mjs`；汇总示例可运行 `node scripts/make-today-sample.mjs`（输出 `artifacts/psd-today/`）。本机 Photoshop COM 实机检查（首开 + 另存重开警告、位深/色彩模式、渲染 PNG）可运行 `pwsh -File scripts/verify-psd-p0-live.ps1 -Paths <导出文件列表> -OutDir <报告目录>`。
+构建后在仓库根目录运行以下 PowerShell 命令。前三项离线检查无需 Photoshop。最后一项通过 Windows COM 记录首开和另存重开时的文字警告、位深、色彩模式及 `nativeLayers` 中的蒙版、剪贴和效果标志，并生成 PNG。
+
+```powershell
+$run = Join-Path ./artifacts ([guid]::NewGuid().ToString('N'))
+$env:PSD_DELTA_DEMO_DIR = Join-Path $run 'samples'
+try { node scripts/verify-psd-native-delta.mjs } finally { Remove-Item Env:PSD_DELTA_DEMO_DIR }
+node scripts/verify-psd-p0.mjs
+node scripts/verify-psd-live-safety.mjs
+$files = (Get-ChildItem -LiteralPath "$run/samples" -Filter '*.psd').FullName
+./scripts/verify-psd-p0-live.ps1 -Paths $files -OutDir "$run/reports"
+```
+
+实机脚本拒绝验证已经打开的输入文件，也不会覆盖已有输出。请使用新报告目录。脚本仅关闭本次打开的文档和渲染副本，退出时恢复活动文档、标尺单位与对话框设置。检查失败时会报告错误并返回失败状态。加 `-EditText` 可在副本中给首个文字层追加 “ 7”，检查所有层文字是否在另存重开后符合预期。报告中 `open`、`edited`、`reopen` 分别记录三个阶段，需单独核对警告数和字体。
+
+### 复杂分层样本
+
+在仓库根目录运行。生成器需要 Chromium 和本机 Noto Sans SC 可变字体，默认读取 `C:/Windows/Fonts/NotoSansSC-VF.ttf`，可在输出目录后传入字体路径。样本不嵌入字体文件。使用新的输出目录，实机步骤需要 Windows Photoshop 和相同字体。
+
+```powershell
+pnpm build
+New-Item -ItemType Directory -Path artifacts/orbit-run
+node scripts/make-psd-regression.mjs artifacts/orbit-run/input
+$files = (Get-ChildItem artifacts/orbit-run/input -Filter '*.psd').FullName
+./scripts/verify-psd-p0-live.ps1 -Paths $files -OutDir artifacts/orbit-run/ps -EditText
+node scripts/check-psd-regression.mjs artifacts/orbit-run/ps
+```
+
+脚本创建 900×1120 的原创分层海报和四个变体，核对直通、删除、重排、跨组移动和透明度变化。实机脚本在内存中给第一层文字追加“ 7”，另存新文件并重开。检查器验证文字、字体、ID、蒙版、剪贴、效果、结构和透明度，再比较改字前由 Photoshop 输出的 PNG 像素。该检查不评估不同系统的字体替换或色彩管理。
+
+### P1 图层与文字回归
+
+- `node scripts/verify-psd-txt2.mjs --strict sample1.psd sample2.psd` 对所有指定样本要求保留原生 Txt2，任一回退都会返回失败。普通模式允许检测预期回退。
+- `node scripts/verify-psd-p1.mjs` 使用本地 `NotoSansSC-VF.ttf` 和 `NotoSerifSC-VF.ttf` 检查多语言、400/600/700 字重、原生往返和缺字回退。默认查找 Windows 字体目录，未找到会注明跳过。可设 `PSD_P1_FONT_DIR` 指定目录。设 `PSD_P1_OUT` 为新目录时要求两份字体齐全，并调用 Chromium 生成带预览的 PSD。
+- 在 Windows Photoshop 2026 上用 `./scripts/verify-psd-p0-live.ps1 -Paths $files -OutDir "$run/edited" -EditText` 复测。输入应为包含可编辑文字的 PSD。
 
 ## 重建路径保留位深、色彩模式与图像资源
 
@@ -49,7 +83,9 @@ console.log(exported.data.bytes, exported.data.degraded);
 - **合成图**：未显式传入 `compositePng` 时，按导出图层自底向上合成 RGBA 合并预览（支持 `normal`、`multiply`、`screen`、`darken`、`lighten`、`overlay` 混合与组不透明度），替代旧版默认的全透明空合成图。
 - 报告字段 `preservedFormat: { bitsPerChannel, colorMode }` 会出现在 `exportPsd`、`convertDesign`、CLI `--report` 和 MCP `cg_convert` 输出中。传 `preserveColorMode: false`（CLI `--no-preserve-color-mode`、MCP `preserveColorMode: false`）可强制 8 位 RGB 重建。
 
-限制：完整重建的图层像素来自 UDD 的 8 位 RGBA 预览/图像资产，因此 16/32 位导出仅文件头与文档格式保留原位深，被重建层的有效位精度不恢复（`pixel.bit-depth` / `rgba8-source-rebuild` 降级记录；原生差分不适用于 16 位 `Lr16` 结构）。CMYK 重建的像素从 RGBA 转换且未按 ICC 校色（`colorMode.cmyk` / `rgba-to-cmyk` 记录），但色彩模式、位深和原始 ICC 资源字节保持。另外，ag-psd 直接写出的 PSB 文件在 Photoshop 2026 中可能无法打开；PSB 原样直通不受影响。
+原生图层引用唯一、图层内容和图片资产未改动、边界及格式匹配时，重建可直接复用原始通道。PSD 与 PSB 互转时，RLE 通道仅改写逐行长度表。16/32 位 RGB 和 8 位 CMYK 样本已在 Windows Photoshop 27.0.0 中验证 PSD、PSB 打开和重存。此结果不覆盖超大文件和所有压缩组合。
+
+RGB 16/32 位原生通道和合成预览支持[高位深像素编辑](#高位深像素编辑)。来自 RGBA8 的新图层、替换图像和显式 PNG 合成预览受原始精度限制。默认 CMYK 重新编码使用近似转换。要按 ICC 转换，可使用下文的 `convertPsdIcc` 或 [Photoshop 原生入口](../../agent/README.md#icc-转换)。
 
 ## 通用文本样式：渐变、描边、阴影与旋转
 
@@ -62,7 +98,51 @@ PSD 与 CGPKG/Scene 之间往返支持以下可直接用于案例图的通用文
 
 其他无法结构化的文字样式（如径向/锥形渐变文字、`blur()` 等非 `drop-shadow` 滤镜、竖排 `writing-mode`、文字层背景）在提供 `--rasterize` 时会**按节点自动栅格化为图片图层**，并在 `degraded` 中记录 `scene.text` / `rasterize`；没有栅格化器时保留可编辑文字并记录忽略的 CSS 属性。基础通用样式已验证可生成可编辑 PSD 文字与 `Txt2`；Photoshop 实机外观复核仍待补。
 
+## 独立生成复杂文字和转换 ICC
+
+Node 和支持 WebAssembly、Intl.Segmenter 的现代浏览器可直接调用以下接口。排版需要字体二进制，校色需要 ICC 二进制。生成端无需启动 Photoshop。
+
+### 可编辑文字
+
+在 UDD 文字节点上显式指定 `text.layout`。完整的多字体资产绑定示例见 [independent-layout.mjs](../../../scripts/independent-layout.mjs)。
+
+```ts
+node.text.layout = { type: 'paragraph', width: 526, height: 298 };
+const result = await exportPsd(document, { assets, generateTextLayout: true });
+if (!result.ok) throw new Error(JSON.stringify(result.errors));
+```
+
+- 使用 72 ppi、RGB8 画布。框原点为段落左上角或点文字基线锚点。支持 `point`、`paragraph`、`vertical`、`arc` 和 `curve`。弧形使用 `bend` 百分比，曲线使用相对框原点的三次贝塞尔控制点，见[路径样稿](../../../scripts/fixtures/path.layout.json)。竖排、弧形、曲线限单行。
+- HarfBuzz 与 bidi-js 处理塑形与双向顺序。字体轮廓生成图层预览，TySh 和 Txt2 记录可编辑文字。区域文字按字形宽度折行，包含常用中文标点的比例宽度及避头处理。提供 `fontVariationSettings` 时按字体轴范围校验。
+- 缺字、字号区间切开字素、溢出段落高度、超出路径长度、仿射或旋转变换等不支持情形返回 `PSD_TEXT_COMPOSITION`。不要同时指定原生保留或外部合成图。字体须在 Photoshop 端匹配。独立预览和 Photoshop 重排的抗锯齿、弧形及基线可能有差异。
+
+### ICC 转换
+
+```ts
+import { convertPsdIcc } from '@canvas-gui/formats-psd';
+
+const { bytes, textLayers } = await convertPsdIcc(input, {
+  destination: targetIccBytes, intent: 'relative', blackPoint: true,
+  flatten: false, dither: false
+});
+```
+
+- 读取内嵌源配置，按目标 ICC 决定 RGB 或 CMYK 并嵌入目标配置。缺失、损坏、模式不符或无法建立变换时抛错。意图可选 `relative`、`perceptual`、`absolute`、`saturation`。默认相对色度、开启黑点补偿、关闭抖动。8 位可选有序抖动，16 位保持整数通道精度。
+- 输入限 RGB/CMYK 8 或 16 位，每画布及单层上限 3200 万像素，合成图需不透明、无专色并使用原始或 RLE 压缩。分层保留像素透明度、文字及样式。调整层、智能对象、含颜色的矢量层和图层效果需另选 `flatten: true` 校样，输出单层。分层输出的合成预览取自源合成图，Photoshop 按目标色域重新混合后可能出现局部色差。
+- 对普通 RGB8 图文转 CMYK8 的样稿，实测启用 `refineInks: true` 调整小色板量化，同时用 `compensateTextEdges: true` 校正不透明底色上的文字边缘。两项默认关闭。前者不能与抖动同时开启，后者要求无组、正常混合、全不透明度、无蒙版及剪贴。边缘补偿仅修改当前背景对应的文字缓存，改字、移动或换底后需重新检查。
+- Vite 等打包器应发布 HarfBuzz 和 LittleCMS 的 WASM 资源。可用 `wasmUrl` 指定 lcms.wasm 的访问地址。例见[浏览器端逐字节验证](../../../scripts/check-independent-browser.mjs)。
+
+### 独立生成实机复验
+
+构建后运行 `node scripts/verify-psd-independent.mjs` 可用仓库内测试字体和合成 ICC 离线验证。实机复验使用文末原生脚本输出的固定色彩对照目录。需保留相同的源 PSD、配置文件及渲染图，变更控制文件后需单独建立基线。
+
+```powershell
+./scripts/verify-independent-live.ps1 -OutDir artifacts/independent-run -Profiles artifacts/precision-run -Controls artifacts/psd-p0-live/fixtures
+```
+
 ## 默认从字体生成 Txt2
+
+以下行为适用于没有显式设置 `text.layout` 的文字节点。
 
 导出含可编辑文字的 PSD 或 PSB 时，会自动尝试生成文档级 Txt2。需要提供字体文件所在的资产存储，无需源 PSD。命令行示例在仓库根目录构建后运行。
 
@@ -77,16 +157,16 @@ if (result.ok && result.data) console.log(result.data.degraded);
 
 CLI 保留显式开启开关 `--generate-txt2`，用 `--no-generate-txt2` 关闭。`exportPsd`、`convertDesign`、`exportDesign` 和 MCP 的 `cg_convert` 使用 `generateTextLayout: false` 关闭。关闭后仍导出可编辑文字。使用 `--rasterize` 可以为可编辑文字附带预览。配合 `--rasterize-text` 会把文字转为图片并跳过自动排版，不能同时显式指定 `--generate-txt2`。
 
-- 支持横排点文字、每层单一样式、常用简繁汉字、拉丁字符及 BMP 常用符号（如 `→ € ¥ © ® ™ ± × ÷ ●`）、显式换行（含空行与尾部换行）、左中右及 `justify-*` 对齐、旋转、字距、下划线（Txt2 键 `16: 2`）与删除线（键 `15: 2`）。字体须有可识别的 PostScript 名、Unicode cmap 4 或 12 和水平度量表。
-- 行高支持数值像素或字符串（`'24px'`、`'1.4'`、`'1.5em'`、`'120%'`、`'normal'`），统一换算为像素 leading，TySh 与 Txt2 保持一致。复杂塑形脚本区（阿拉伯、希伯来、天城文、泰文、缅甸文、组合附加符号等）、混合样式 `styleRuns` 和仿射矩阵仍不支持生成，触发整份回退。
+- 支持横排点文字、同层多字体、多字号、多颜色样式区间、常用简繁汉字、拉丁字符及 BMP 常用符号（如 `→ € ¥ © ® ™ ± × ÷ ●`）、显式换行（含空行与尾部换行）、左中右及 `justify-*` 对齐、旋转、字距、下划线（Txt2 键 `16: 2`）与删除线（键 `15: 2`）。字体须有可识别的 PostScript 名、Unicode cmap 4 或 12 和水平度量表。
+- 行高支持数值像素或字符串（`'24px'`、`'1.4'`、`'1.5em'`、`'120%'`、`'normal'`），统一换算为像素 leading，TySh 与 Txt2 保持一致。复杂塑形脚本区（阿拉伯、希伯来、天城文、泰文、缅甸文、组合附加符号等）和仿射矩阵仍不支持生成，触发整份回退。
 - 字体资产按 `id` → `postScriptName` → `family`（含大小写容错）查找，多候选按 `fontWeight` 距离与 `fontStyle` 消歧；把 PostScript 名直接写在 `fontFamily` 中也能正确映射到对应字重。
 - 文档资产缺少字体二进制时，可传 `resolveFontBytes`（`exportPsd` / `exportDesign` / `convertDesign` 的同名选项）提供外部字体文件字节（如本机已安装字体）；CLI `cg convert` 与 MCP `cg_convert` 导出 PSD 时默认启用内置系统字体解析器（只读扫描系统字体目录，按 `OS/2.usWeightClass` 匹配字重、内置位标记斜体，不安装或修改任何字体），CLI 可用 `--no-system-fonts` 关闭。
 - 做配套字体交付包时，可传 `preferResolvedFontBytes: true`（`PsdExportOptions` / `ExportDesignOptions` / `ConvertOptions`）：当外部解析器能提供 PostScript 名完全一致的字体文件字节时，Txt2 优先用该二进制生成，保证字形编号与将要交付的完整字体一致；并用 `onFontUsed` 回调获取 Txt2 实际使用的每个唯一字体二进制。Node 侧完整打包实现见 `packages/agent/src/cli/font-package.ts`，规则文档见根目录《psd字体与导出规则.md》。
 - 写入 Txt2 版本 13，包含引擎信息、字体版本（如有）、逐行字形和位置。关闭自动字偶距和连字。未实现复杂文字塑形、自动折行及通用的 Photoshop 基线算法。字体仍需另行安装，尤其注意子集字体与本机完整版的字形编号可能不同。
-- 可变字体仅支持单一 `wght` 轴。优先使用文字样式的字重，其次为字体资产声明值，均未指定时采用 `fvar` 默认值。不同字重各有独立的字体记录，不再叠加仿粗。非默认字重需要隐式字形索引的 HVAR，支持 avar 1.0 映射。多轴、越界或无法计算字宽时整份回退。
+- 支持包含 `wght` 的多轴可变字体。可使用 `fontVariationSettings: { wght: 600, wdth: 85 }` 指定坐标。缺省字重优先使用文字样式的字重，其次为字体资产声明值，均未指定时采用 `fvar` 默认值。不同坐标组合各有独立的字体记录，不再叠加仿粗。非默认字重支持 HVAR 隐式索引及显式 DeltaSetIndexMap 格式 0/1，支持 avar 1.0 映射。Noto Sans SC 与 Noto Serif SC 的假名混排按行判断数字所属文字，假名后的数字使用默认字形，切换到拉丁字母后恢复 `locl`。未知轴、越界、无法计算字宽或需要多轴 CJK 轮廓插值时整份回退。
 - 拉丁非 CJK 行框采用 Photoshop 2026 实测关系：外层顶线 `top = (units + sCapHeight)/2`，内层顶线 `innerTop = top`，内层底线 `innerBottom = (units - sCapHeight)/2`，外层底线 `bottom = -head.yMin`（已核对 14 种拉丁字体原生 Txt2）；无 `sCapHeight` 时回退原字体度量。CJK 字体按 `typoAsc` 作顶线，并使用 `gvar` 计算当前字重下 h、p 轮廓上下界作内层行框；CJK 判定改为扫描 `cmap` 是否映射 `U+4E00–9FFF` 汉字（兼容缺少 U+4E00 的子集字体）。
 - `text.variable-font` 的 `experimental-weight-axis` 记录列出实际写入的字重。TySh 单独无法保存此轴值，若 Photoshop 放弃 Txt2，仍可能显示默认实例。可用 `inspectPsdTextLayout` 查看样式的 `designCoordinates`，其顺序对应字体轴顺序。
-- 缺字（字形不在字体中）、复杂塑形、混合样式或回读不一致时，导出器放弃整份 Txt2，按原流程导出，并在 `degraded` 中记录 `text.generated-layout`。没有可编辑文字层时不生成 Txt2。单独指定 `preserveNativeTextLayout: true` 时只尝试保留原生排版。显式将保留和生成都设为 `true` 时按冲突回退。
+- 缺字（字形不在字体中）、复杂塑形或回读不一致时，导出器放弃整份 Txt2，按原流程导出，并在 `degraded` 中记录 `text.generated-layout`。没有可编辑文字层时不生成 Txt2。单独指定 `preserveNativeTextLayout: true` 时只尝试保留原生排版。显式将保留和生成都设为 `true` 时按冲突回退。
 - **文字层像素缓存与“打开即见字”**：Photoshop 打开 PSD 时使用文字层自带的像素通道显示，不会自动按 Txt2/TySh 光栅化。若 UDD 没有 `text.preview`，文字层像素框为空（`degraded` 记录 `text.raster-preview`），虽然文字参数 0 警告且可编辑，画面上需触发一次文字重排（如编辑文字）才显示。从 `.cgpkg` 转出时推荐用 **`--text-previews`**（CLI）/ `textPreviews: true`（MCP `cg_convert`、SDK `convertDesign` 需配 `textPreviewRasterizer`）：它只为可编辑文字渲染预览位图（内部走独立 `textPreviewRasterizer` 钩子），**不会**像 `--rasterize` 那样把 SVG/Canvas/复杂 CSS 节点也栅格化，所有文字层保持可编辑、Txt2 保留且首开即见字。
 
 [Windows Photoshop 2026 实测](../../../后续解决方案评估.md) 中，峰会海报的 35 层和小票海报的 20 层文字首次打开及编辑另存重开均无警告。缺少本机擎天简字体时，峰会海报使用该字体的 3 层仍会报警。验证新字体或新版本时，请在副本上检查图层警告、文字和位置，编辑后另存、关闭再重开。离线自检可运行 `node scripts/verify-psd-generate-txt2.mjs`。
@@ -105,6 +185,97 @@ node scripts/verify-psd-txt2.mjs --inspect ./layout-test.psd
 
 如果源 PSD 已经有 Photoshop 写入的文档级排版数据（`Txt2`），且文字未修改，重建导出时会优先复用原始排版。导入过的 PSD 文档在默认重建（未显式传入文字排版选项）时自动尝试该路径；直接调用 `exportPsd` 时也可显式传入 `preserveNativeTextLayout: true`。请传入导入时返回的 `assets`，导出器会重新读取源文件和图层像素，额外占用内存。
 
-目前只尝试保留 8 位 RGB 文档中的横排、单字体点文字。支持重排图层，但要保留原始图层来源、预览和画布。任一文字层不符合条件、缺少原文件或写入后回读不一致时，整份文件按默认方式导出，原因见 `degraded` 中的 `text.native-layout`。省略的段落属性按 ag-psd 的默认值等价比较，不再因 `paragraphStyle` 默认值差异回退。此选项无法为新建文档或改写过的文字生成新排版。交付前请在 Photoshop 中检查字体、编辑和另存重开。
+目前只尝试保留 8 位 RGB 文档中的横排、单字体点文字。支持重排图层，但要保留原始图层来源、预览和画布。若原始文字层的像素框为空且没有位图，使用和导入时相同的文字框估算与样式签名核对。此路径只保留排版，不补绘预览。删除已有预览、改字、换字体或移动仍会触发保护。任一文字层不符合条件、缺少原文件或写入后回读不一致时，整份文件按默认方式导出，原因见 `degraded` 中的 `text.native-layout`。省略的段落属性按 ag-psd 的默认值等价比较，不再因 `paragraphStyle` 默认值差异回退。此选项无法为新建文档或改写过的文字生成新排版。交付前请在 Photoshop 中检查字体、编辑和另存重开。
 
 诊断时可把 `ag-psd` 的 `readPsd` 结果传给 `inspectPsdTextLayout`，查看字体表、图层索引、变换、样式区间和逐行字形编号。缺少 `Txt2`、版本不支持或校验失败时会抛出错误。也可在仓库根目录构建后运行 `node scripts/verify-psd-txt2.mjs --inspect sample.psd`。报告包含文字原文。
+
+### P3 排版与通道复验
+
+已有 Photoshop 排版通过原生 TySh 和 Txt2 一起保留。区域文字、竖排、弧形变形、曲线路径、阿拉伯文和泰文验证的是保留、在 Photoshop 内编辑与重开。纯 TypeScript 生成器支持横排点文字。Windows 可使用 [Photoshop 排版入口](../../agent/README.md#从-json-生成可编辑文字) 从 JSON 创建复杂文字。段落收窄测试由 Photoshop 执行重排。
+
+以下命令在项目根目录执行，使用已构建的包、Windows Photoshop、Edge 以及样稿所用字体。各输出目录必须是新目录。可把最后三个控制文件路径替换为自己的 16 位 RGB、32 位 RGB 和 8 位 CMYK 样本。仅验证文字时省略控制文件、控制目录和相应的循环。
+
+```powershell
+$root = 'artifacts/my-p3'
+./scripts/verify-psd-p3-live.ps1 -Create -OutDir "$root/master"
+node scripts/make-psd-p3-type.mjs "$root/type"
+node scripts/prepare-psd-p3.mjs "$root/master" "$root/type" "$root/input" native-16bit.psd real-32bit.psd native-cmyk.psd
+$files = (Get-ChildItem "$root/input" -File | Where-Object Name -Match '^(Atlas|Path|Specimen)-.*\.ps[bd]$').FullName
+./scripts/verify-psd-p3-live.ps1 -Paths $files -OutDir "$root/live"
+foreach ($ext in 'psd', 'psb') {
+  $controls = (Get-ChildItem "$root/input" -Filter "*.$ext" | Where-Object Name -Match '^(native-|real-)').FullName
+  ./scripts/verify-psd-p0-live.ps1 -Paths $controls -OutDir "$root/control-$ext"
+}
+node scripts/check-psd-p3.mjs "$root/input" "$root/live" "$root/control-psd" "$root/control-psb"
+$edited = (Get-ChildItem "$root/live" -Filter '*.edited.psd').FullName
+node scripts/verify-psd-txt2.mjs --strict @edited
+```
+
+### 高位深像素编辑
+
+在 `exportPsd` 中用 `highDepthEdits` 按 Photoshop 原始图层数字 ID 修改像素。导出器会绕过原文件直通，解码指定图层，执行同步回调，再写回高位深通道并计算合成预览。源文件与 UDD 图片资产保持原样。示例将 7 号图层的蓝色分量减半。
+
+```ts
+import { exportPsd, type HighDepthEdits } from '@canvas-gui/formats-psd';
+
+const edits: HighDepthEdits = new Map([[7, ({ data }) => {
+  for (let i = 2; i < data.length; i += 4) data[i] *= 0.5;
+}]]);
+const result = await exportPsd(document, { assets, highDepthEdits: edits });
+if (!result.ok) console.error(result.errors);
+```
+
+- 回调接收 `width`、`height`、`data`。数据为非预乘 RGBA。16 位为 `Uint16Array`，写入前自行限制到 0–65535。32 位为线性 `Float32Array`，RGB 可以超过 1，Alpha 必须在 0–1 范围，所有值必须有限。
+- 要求可绑定到原始 PSD/PSB 的普通 RGB 16/32 位像素层。不可同时覆盖合成图或关闭原始色彩模式保留。支持带单个像素蒙版的图层，现存蒙版随图层保留。缺失 ID、复合蒙版、智能对象、文字层和无效 HDR 样本会触发 `PSD_HIGH_DEPTH_EDIT`，不会直接返回未改动的原稿。
+- 透明度、可见性等图层属性可以独立变化。替换 RGBA8 资产不能恢复原图精度。合成器支持的混合模式见上文，图层效果、剪贴和蒙版的最终外观仍需在 Photoshop 中核对。
+
+### 独立通道编辑
+
+需要修改单个分色、蒙版或嵌入对象时，可直接传入 PSD/PSB 字节。下例反转 16 位 CMYK 的青色分色。图层 ID 来自原文件的 `lyid`。
+
+```ts
+import { editPsdChannels } from '@canvas-gui/formats-psd';
+
+const { bytes, warnings } = await editPsdChannels(input, {
+  psb: true,
+  edits: [{
+    layerId: 9, channel: 'cyan',
+    edit({ data }) {
+      if (!(data instanceof Uint16Array)) throw Error('Expected CMYK16');
+      for (let i = 0; i < data.length; i++) data[i] = 65535 - data[i];
+    }
+  }]
+});
+```
+
+- 回调同步原地修改一维平面，按从左至右、从上到下存储。默认沿用容器类型。支持 RGB 的 `red/green/blue`、CMYK 的 `cyan/magenta/yellow/black`，及已有的 `alpha`、`mask`。蒙版宽高独立于图层。8/16 位分别为 Uint8Array、Uint16Array，数值增大代表墨量或覆盖率增加。RGB32 为 Float32Array，颜色可超过 1，蒙版与透明度须在 0–1 内。
+- 本路径保留原 ICC 配置与未改动通道的压缩载荷。切换容器时会转换 RLE 行长度表。分色编辑不经过 RGB。CMYK 要求最终合成图不透明。画布和单层均限制 1600 万像素，解码时还受内存限制。32 位 RGB 写入 ZIP 预测编码。额外专色、重复 ID、无效样本和未绑定通道会报错。
+- 合成预览考虑栅格蒙版、剪贴栈、组透明度和常见混合模式。图层效果、调整层、矢量及羽化蒙版等会提示预览近似，交付前请检查 `warnings` 和 Photoshop 实机外观。
+- 嵌入对象使用 `{ layerId: 8, embedded: [{ layerId: 23, channel: 'red', edit }] }`。支持同位深 RGB PSD/PSB、原尺寸轴对齐实例，最多三层嵌套。所有共享实例同时更新。缩放、变形、滤镜及外链写入会失败。只保留外链记录，不读取外部路径。可传 `availableLinks: new Set([...])`，按链接 GUID 识别缺失资源，未传时提示未核验。
+
+### 字体交付与大文件复验
+
+`await preflightPsdFonts(input, fontBinaries)` 从有效 Txt2 排版中提取实际使用的字体、版本、设计轴和图层。第二个参数为待交付的字体文件字节数组。按 PostScript 名和可变字体命名实例比对，报告 `matched`、`missing`、`ambiguous`、`version-mismatch`、`unknown-version` 或 `axis-mismatch`。版本相同也可能有不同字形集，交付仍需匹配字体二进制。不会扫描系统或安装字体。
+
+构建后可运行以下命令。前两条离线执行。第三条在 Windows Photoshop 环境中使用内嵌 Japan Color 2001 Coated 配置的 PSD。实机检查包含独立预期图、逐通道对照、打开和另存重开，覆盖超出普通 PSD 宽度限制的 32768 × 256 PSB。该大尺寸控制文件约 66 MB，未验证数 GB 的文件。峰值内存取自独立 Node 进程，包含样本生成及回读。
+
+```powershell
+node scripts/verify-psd-channels.mjs
+node scripts/verify-psd-portability.mjs
+./scripts/verify-psd-delivery-live.ps1 -OutDir artifacts/delivery -Japan artifacts/precision-run/Japan.psd
+```
+
+打开输出目录中的 `comparison.html` 查看不同阶段及放大差异。`metrics.json` 保存通道结果和版本信息。字体缺失用例预期出现一次警告。版本变化用例只修改 PSD 内声明，未安装不同字体。Sketch 归档改字和[原生客户端验收](../sketch/README.md#第三方保存后验收)分开记录。
+
+### 从零排版、ICC 和像素复验
+
+在仓库根目录执行 `pnpm build` 后，可运行下列命令。第一条离线执行。实机脚本要求 Windows、Photoshop、样稿字体和 sRGB、Adobe RGB (1998)、Japan Color 2001 Coated 配置文件。输出目录须为新目录。固定色差阈值针对本项目两份控制样本，其他图片需按实际色域另行评估。
+
+```powershell
+node scripts/verify-psd-precision.mjs
+$fixtures = 'artifacts/psd-p0-live/fixtures'
+./scripts/verify-psd-precision-live.ps1 -OutDir artifacts/precision-run -Cmyk "$fixtures/native-cmyk.psd" -Rgb16 "$fixtures/native-16bit.psd"
+node scripts/psd-precision-viewer.mjs artifacts/precision-run
+```
+
+`metrics.json` 记录相同阶段的原稿和输出对比。打开 `comparison.html` 可离线查看图像、移动分隔线、放大差异。页面内嵌渲染内容，分享时请留意样稿中是否有敏感信息。ICC 对照先合并各自的最终外观，再统一转换到 sRGB。RGB 平均绝对误差和通道最大差均按 0–255 统计，不能代替印刷 ΔE 检测。

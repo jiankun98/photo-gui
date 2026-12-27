@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { DragEvent } from 'react';
 import { blobUrl, downloadBytes, revokeUrls } from './lib/blob';
 import { buildTree, countNodes, findTreeItem, flattenTree } from './lib/model';
 import { attachSvgScans, frameDeltaToSvg } from './lib/svg-items';
@@ -22,9 +21,7 @@ import {
 import { markItem, setItemAttribute, suggestItemId, translateItem } from './lib/svg-edit-ops';
 import { setNodeColor, setNodeFrame, setNodeOpacity } from './lib/node-edit-ops';
 import { pickSvgElement, scanSvgElements, type SvgElementInfo } from '@canvas-gui/core/schema';
-import { DropZone, EmptyState } from './components/DropZone';
 import { DegradationPanel } from './components/DegradationPanel';
-import { ErrorView } from './components/ErrorView';
 import { Inspector } from './components/Inspector';
 import { LayerTree, type Selection } from './components/LayerTree';
 import { Stage, type DragState, type HoverTarget } from './components/Stage';
@@ -36,14 +33,17 @@ const ZOOM_MAX = 8;
 const ZOOM_STEP = 1.25;
 const FIT_PADDING = 48;
 
-export function App() {
-  const [load, setLoad] = useState<LoadResult | DesignLoadResult | null>(null);
+export async function readFile(file: File): Promise<LoadResult | DesignLoadResult> {
+  return isDesignFileName(file.name) ? loadDesignFile(file) : loadPackageFile(file);
+}
+
+export function App({ load, openFile }: { load: LoadResult | DesignLoadResult; openFile(file: File): void }) {
+  const designLoad = 'format' in load ? load : null;
   const [session, setSession] = useState<EditSession>(() => createSession());
-  const [viewMode, setViewMode] = useState<ViewMode>('preview');
+  const [viewMode, setViewMode] = useState<ViewMode>(designLoad ? 'breakdown' : 'preview');
   const [selection, setSelection] = useState<Selection | null>(null);
   const [zoom, setZoom] = useState(1);
   const [zoomMode, setZoomMode] = useState<'fit' | 'manual'>('fit');
-  const [dragging, setDragging] = useState(false);
   const [centerSize, setCenterSize] = useState({ width: 0, height: 0 });
   const [rendering, setRendering] = useState(false);
   const [exporting, setExporting] = useState(false);
@@ -58,11 +58,8 @@ export function App() {
   });
 
   const centerRef = useRef<HTMLDivElement>(null);
-  const fileInputRef = useRef<HTMLInputElement>(null);
 
-  const baseContents = load?.ok ? load.contents : undefined;
-  /** 导入的设计格式结果（含降级报告）；`.cgpkg` 入口没有这些字段。 */
-  const designLoad = load && 'format' in load ? (load as DesignLoadResult) : null;
+  const baseContents = load.contents;
   const contents = useMemo(
     () => (baseContents ? applySession(baseContents, session) : undefined),
     [baseContents, session]
@@ -128,35 +125,6 @@ export function App() {
   useEffect(() => {
     if (zoomMode === 'fit') setZoom(fitZoom);
   }, [zoomMode, fitZoom]);
-
-  const openFile = useCallback(async (file: File) => {
-    // 设计格式（PSD/PSB、Sketch、Figma bridge JSON）走 UDD 导入；其余走 .cgpkg。
-    const isDesign = isDesignFileName(file.name);
-    const result: LoadResult | DesignLoadResult = isDesign
-      ? await loadDesignFile(file)
-      : await loadPackageFile(file);
-    setLoad(result);
-    setSession(createSession());
-    setSelection(null);
-    setZoomMode('fit');
-    // 导入的设计文件没有包内 preview.png（那是导出时渲染的旧图），
-    // 因此默认走「结构拆解」的实时渲染，避免用户看到 1×1 占位图。
-    setViewMode(isDesign ? 'breakdown' : 'preview');
-    setPicking(false);
-    setHover(null);
-    setDrag(null);
-    setNote(null);
-  }, []);
-
-  const handleDrop = useCallback(
-    (event: DragEvent<HTMLDivElement>) => {
-      event.preventDefault();
-      setDragging(false);
-      const file = event.dataTransfer.files?.[0];
-      if (file) void openFile(file);
-    },
-    [openFile]
-  );
 
   const manualZoom = useCallback((next: number) => {
     setZoomMode('manual');
@@ -364,7 +332,7 @@ export function App() {
 
   // --- export ------------------------------------------------------------------
 
-  const baseName = (load?.fileName ?? 'design').replace(/\.cgpkg$/i, '');
+  const baseName = load.fileName.replace(/\.cgpkg$/i, '');
 
   const exportPng = useCallback(() => {
     if (!contents) return;
@@ -426,24 +394,13 @@ export function App() {
     }
   }, [baseContents, session, baseName]);
 
-  const errors = load && !load.ok ? load.errors : [];
-  const warnings = load?.warnings ?? [];
+  const { errors, warnings } = load;
   const dirty = isDirty(session);
 
   return (
-    <div
-      className="app"
-      onDragOver={(event) => {
-        event.preventDefault();
-        if (!dragging) setDragging(true);
-      }}
-      onDragLeave={(event) => {
-        if (event.currentTarget === event.target) setDragging(false);
-      }}
-      onDrop={handleDrop}
-    >
+    <>
       <Toolbar
-        fileName={load?.fileName ?? null}
+        fileName={load.fileName}
         hasPackage={Boolean(contents)}
         viewMode={viewMode}
         onViewModeChange={setViewMode}
@@ -453,7 +410,7 @@ export function App() {
         onZoomOut={() => manualZoom(zoom / ZOOM_STEP)}
         onZoomFit={() => setZoomMode('fit')}
         onZoomActual={() => manualZoom(1)}
-        onOpenFile={(file) => void openFile(file)}
+        onOpenFile={openFile}
         onExportPng={exportPng}
         onExportHtml={exportHtml}
         onRenderPng={() => void renderPng()}
@@ -535,11 +492,7 @@ export function App() {
               executeCanvasScripts
               onMountState={handleMountState}
             />
-          ) : load ? (
-            <ErrorView fileName={load.fileName} errors={errors} onReset={() => setLoad(null)} />
-          ) : (
-            <EmptyState onPick={() => fileInputRef.current?.click()} />
-          )}
+          ) : null}
         </div>
 
         {contents ? (
@@ -557,8 +510,8 @@ export function App() {
       </div>
 
       <StatusBar
-        fileName={load?.fileName ?? null}
-        bytes={load?.bytes ?? 0}
+        fileName={load.fileName}
+        bytes={load.bytes}
         manifest={contents?.manifest ?? null}
         nodeCount={nodeCount}
         zoom={zoom}
@@ -571,19 +524,6 @@ export function App() {
         canRedo={canRedo(session)}
       />
 
-      <input
-        ref={fileInputRef}
-        type="file"
-        accept=".cgpkg,.psd,.psb,.sketch,.json"
-        hidden
-        onChange={(event) => {
-          const file = event.target.files?.[0];
-          if (file) void openFile(file);
-          event.target.value = '';
-        }}
-      />
-
-      <DropZone visible={dragging} />
-    </div>
+    </>
   );
 }

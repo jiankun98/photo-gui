@@ -4,12 +4,18 @@
   "type": "module",
   "description": "Browser-safe PSD/PSB importer into the unified design document model.",
   "exports": {
+    "./importer": {
+      "types": "./dist/importer.d.ts",
+      "import": "./dist/importer.js"
+    },
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     }
   },
-  "files": ["dist"],
+  "files": [
+    "dist"
+  ],
   "scripts": {
     "build": "tsc -b",
     "typecheck": "tsc -b --pretty false"
@@ -18,6 +24,10 @@
     "@canvas-gui/core": "workspace:*",
     "@canvas-gui/document": "workspace:*",
     "@canvas-gui/formats-shared": "workspace:*",
-    "ag-psd": "34.2.8"
+    "ag-psd": "34.2.8",
+    "bidi-js": "1.1.0",
+    "fflate": "0.8.4",
+    "harfbuzzjs": "1.6.4",
+    "lcms-wasm": "1.0.5"
   }
 }

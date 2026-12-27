@@ -72,6 +72,7 @@ async function verifyDeltaScope() {
       mkText('TextB', 'Beta Original', 20, 150, [240, 220, 120])
     ]
   };
+  fixture.children.forEach((layer, i) => { layer.id = [1, 7, 9, 13, 17][i]; });
   const source = writePsdUint8Array(fixture, { generateThumbnail: false });
   const imp = await importPsd(source, { fileName: 'delta-src.psd' });
   assert.ok(imp.ok, JSON.stringify(imp.errors));
@@ -126,6 +127,15 @@ async function verifyDeltaScope() {
   assert.ok(findLayer(parsedOut, 'Masked').effects?.outerGlow);
   assert.ok(Math.abs(findLayer(parsedOut, 'MoveMe').opacity - 0.42) < 0.01);
   assert.equal(findLayer(parsedOut, 'DeleteMe'), undefined);
+  for (const layer of fixture.children.filter(l => l.name !== 'DeleteMe')) {
+    assert.equal(findLayer(parsedOut, layer.name).id, layer.id, 'keep source id for ' + layer.name);
+  }
+  const addedId = findLayer(parsedOut, 'AddedRect').id;
+  assert.ok(addedId > 0 && !fixture.children.some(l => l.id === addedId));
+  for (const record of outRaw.records) {
+    assert.equal(record.blocks.filter(b => b.block.key === 'lyid').length, 1);
+    assert.ok(!record.blocks.some(b => b.block.key === 'LyId'));
+  }
 
   // Unchanged text records kept original TySh verbatim when output has no Txt2.
   assert.equal(outRaw.tailBlocks.some((b) => b.block.key === 'Txt2'), false);
@@ -141,9 +151,14 @@ async function verifyDeltaScope() {
   assert.ok(dupOut.ok, JSON.stringify(dupOut.errors));
   const dupParsed = readPsd(dupOut.data.bytes, { skipLayerImageData: true, skipCompositeImageData: true, skipThumbnail: true, skipLinkedFilesData: true });
   const ids = [];
-  const collectIds = (ls) => (ls || []).forEach((l) => { if (l.id !== undefined) ids.push(l.id); if (l.children) collectIds(l.children); });
+  const collectIds = (ls) => (ls || []).forEach((l) => {
+    assert.ok(Number.isInteger(l.id) && l.id > 0, 'missing lyid: ' + l.name);
+    ids.push(l.id);
+    if (l.children) collectIds(l.children);
+  });
   collectIds(dupParsed.children);
-  assert.equal(ids.length, new Set(ids).size, 'Layer IDs (LyId) must remain unique');
+  assert.equal(ids.length, fixture.children.length + 1);
+  assert.equal(ids.length, new Set(ids).size, 'Layer IDs (lyid) must remain unique');
 
   // convertDesign plumbing for nativeDelta.
   const conv = await convertDesign(source, { to: 'psd', generateTextLayout: false });
@@ -218,6 +233,55 @@ async function verifyRebuildPreservation() {
       assert.equal(ov.getUint16(24, false), 3);
     }
   }
+  // Non-8-bit data cannot be recovered from the RGBA8 projection. Retain the
+  // original channel streams on untouched layers, even when a sibling changes.
+  for (const bitsPerChannel of [16, 32]) {
+    const data = bitsPerChannel === 16 ? new Uint16Array(256) : new Float32Array(256);
+    for (let i = 0; i < data.length; i++) {
+      const fraction = i % 4 === 3 ? 1 : (i + 0.25) / 256;
+      data[i] = bitsPerChannel === 16 ? Math.round(fraction * 65535) : fraction;
+    }
+    const input = writePsdUint8Array({ width: 8, height: 8, bitsPerChannel, colorMode: 3,
+      children: [
+        { name: 'Precision', id: 10, imageData: { width: 8, height: 8, data } },
+        { name: 'Other', id: 11, imageData: pixels(8, 8, [220, 80, 60]) }
+      ] });
+    const { document, assets } = (await importPsd(input)).data;
+    const plane = bytes => readPsd(bytes, { useRawData: true, skipCompositeImageData: true })
+      .children.find(l => l.id === 10).rawData.channels;
+    const nodes = collectUddNodes(document);
+    nodes.find(n => n.name === 'Other').opacity = 0.3;
+    const output = await exportPsd(document, { assets });
+    assert.deepEqual(plane(output.data.bytes), plane(input));
+    const image = n => document.assets.images.find(a => a.id === nodes.find(l => l.name === n).image.assetId);
+    const replacement = image('Other');
+    Object.assign(image('Precision'), { sha256: replacement.sha256, byteLength: replacement.byteLength });
+    const swapped = await exportPsd(document, { assets });
+    assert.notDeepEqual(plane(swapped.data.bytes), plane(input));
+  }
+
+  // A deliberately non-canonical PackBits stream (literal runs of identical
+  // bytes) must survive PSD -> PSB -> PSD without decoding and recompressing.
+  const channels = [0, 1, 2, 3].map(id => ({ id, compression: 1,
+    data: Uint8Array.of(0, 4, 0, 4, 2, id, id, id, 2, 50, 50, 50) }));
+  const packed = writePsdUint8Array({ width: 3, height: 2, colorMode: 4, bitsPerChannel: 8,
+    children: [{ id: 64, name: 'Packed', top: 0, left: 0, right: 3, bottom: 2,
+      rawData: { colorMode: 4, bitsPerChannel: 8, large: false, channels } }]
+  });
+  const rewrap = async (bytes, from, to) => {
+    const result = await importPsd(bytes, { fileName: 'packed.' + from });
+    assert.ok(result.ok, JSON.stringify(result.errors));
+    const saved = await exportPsd(result.data.document, { assets: result.data.assets,
+      fileName: 'packed.' + to, preserveOriginal: false });
+    assert.ok(saved.ok, JSON.stringify(saved.errors));
+    return saved.data.bytes;
+  };
+  const planes = bytes => readPsd(bytes, { useRawData: true, skipCompositeImageData: true }).children[0].rawData.channels;
+  const large = await rewrap(packed, 'psd', 'psb');
+  assert.deepEqual(planes(large), channels.map(c => ({ ...c,
+    data: Uint8Array.of(0, 0, 0, 4, 0, 0, 0, 4, ...c.data.subarray(4)) })));
+  assert.deepEqual(planes(await rewrap(large, 'psb', 'psd')), channels);
+
   // Unchanged 16-bit/PSB still hits byte passthrough.
   const psb16 = writePsdUint8Array({
     width: 16, height: 16, colorMode: 3, bitsPerChannel: 16, channels: 3,

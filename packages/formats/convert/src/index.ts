@@ -38,6 +38,7 @@ import {
 } from '@canvas-gui/formats-sketch';
 import {
   detectPsd,
+  createTextLayoutCache,
   importPsd,
   psdExporter
 } from '@canvas-gui/formats-psd';
@@ -279,7 +280,9 @@ export async function exportDesign(
     return exportFigmaBridge(document, { ...options, fileName });
   }
   if (options.to === 'cgpkg') return exportCgpkg(document, { ...options, fileName });
-  return sketchExporter.export(document, { ...options, fileName });
+  const psdText = !options.pageId && !options.frameId && document.source.format === 'psd'
+    ? await createTextLayoutCache(document, options.assets) : undefined;
+  return sketchExporter.export(document, { ...options, fileName, psdText });
 }
 
 /** Convert PSD/PSB <-> Sketch (or same-format rebuild) via UDD. */

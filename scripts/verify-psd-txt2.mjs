@@ -3,6 +3,10 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { readPsd, writePsdUint8Array } from 'ag-psd';
 import { serializeEngineData } from 'ag-psd/dist/engineData.js';
+import { inspectNativePsd } from '../packages/formats/psd/dist/native-delta.js';
+import { importSketch } from '../packages/formats/sketch/dist/index.js';
+import { convertDesign } from '../packages/formats/convert/dist/index.js';
+import { readFormatZip, writeFormatZip } from '../packages/formats/shared/dist/index.js';
 import { exportPsd, importPsd, inspectPsdTextLayout } from '../packages/formats/psd/dist/index.js';
 
 const metadata = { skipLayerImageData: true, skipCompositeImageData: true, skipThumbnail: true, skipLinkedFilesData: true };
@@ -104,6 +108,12 @@ async function regression() {
   assert.deepEqual(report.layers.map(l => l.index), [2, 0, 1]);
   assert.deepEqual(report.layers[0].glyphLines, [[20], [21]]);
   assert.deepEqual(report.layers[0].paragraphs, [3, 4]);
+  const blank = structuredClone(original);
+  blank.children.unshift({ id: 932, name: 'Blank', hidden: true });
+  const withBlank = await write(await load(writePsdUint8Array(blank)));
+  assert.equal(withBlank.psd.children[0].id, 932);
+  assert.equal(withBlank.psd.children[0].hidden, true);
+  assert.deepEqual(inspectPsdTextLayout(withBlank.psd), inspectPsdTextLayout(blank));
   // Native Photoshop 2026 files can have independent editor and frame orders.
   const reordered = structuredClone(raw);
   reordered[98][0] = 13;
@@ -142,6 +152,41 @@ async function regression() {
   swapped.children[1].text.index = 2;
   assert.throws(() => inspectPsdTextLayout(swapped), /text mismatch/);
 
+  const vertical = structuredClone(raw);
+  const glyph = vertical[1][1][0][1][2][0][6][0][6][0];
+  glyph[21] = { 0: [10], 1: [6], 2: [0, 12], 5: 3 };
+  const v = structuredClone(psd);
+  v.children[0].children[1].text.orientation = 'vertical';
+  v.engineData = encode(vertical);
+  const verticalBytes = writePsdUint8Array(v);
+  const verticalCopy = await write(await load(verticalBytes));
+  assert.equal(verticalCopy.psd.engineData, v.engineData);
+  assert.equal(verticalCopy.psd.children[0].children[1].text.orientation, 'vertical');
+  glyph[21][2] = [0];
+  assert.throws(() => inspectPsdTextLayout({ ...v, engineData: encode(vertical) }), /glyph positions/);
+  const sketch = await convertDesign(verticalBytes, { from: 'psd', to: 'sketch' });
+  assert.ok(sketch.ok);
+  const back = await convertDesign(sketch.data.bytes, { from: 'sketch', to: 'psd' });
+  assert.ok(back.ok, JSON.stringify(back.errors));
+  assert.equal(readPsd(back.data.bytes, metadata).engineData, v.engineData);
+  const imported = await importSketch(sketch.data.bytes);
+  assert.ok(imported.ok && imported.data.document.extensions?.psdTextCache);
+  const { document: changedPreview, assets } = imported.data;
+  const images = changedPreview.assets.images;
+  assert.ok(images.length > 1);
+  images[0].sha256 = images[1].sha256;
+  const replaced = await exportPsd(changedPreview, { assets });
+  assert.ok(replaced.ok);
+  assert.equal(readPsd(replaced.data.bytes, metadata).engineData, undefined);
+  const files = readFormatZip(sketch.data.bytes).files;
+  const page = [...files.keys()].find(k => k.startsWith('pages/'));
+  const changed = new TextDecoder().decode(files.get(page)).replace('"string":"重复"', '"string":"更新"');
+  assert.ok(changed.includes('更新'));
+  files.set(page, new TextEncoder().encode(changed));
+  const stale = await convertDesign(writeFormatZip(files), { from: 'sketch', to: 'psd' });
+  assert.ok(stale.ok);
+  assert.equal(readPsd(stale.data.bytes, metadata).engineData, undefined);
+
   const data = await load(source);
   const layers = data.document.pages[0].children[0].children;
   layers[0].children.reverse();
@@ -155,6 +200,16 @@ async function regression() {
   assert.ok(automatic.ok, JSON.stringify(automatic.errors));
   assert.equal(automatic.data.preservedOriginal, undefined);
   assert.equal(readPsd(automatic.data.bytes, metadata).engineData, original.engineData);
+  assert.ok(automatic.data.nativeDelta);
+  const before = inspectNativePsd(source);
+  const after = inspectNativePsd(automatic.data.bytes);
+  for (const id of [100, 101, 102]) {
+    const oldLayer = before.records.find(record => record.lyId === id);
+    const newLayer = after.records.find(record => record.lyId === id);
+    assert.ok(oldLayer && newLayer);
+    assert.deepEqual(newLayer.recordBytes, oldLayer.recordBytes, 'unchanged Txt2 must preserve native TySh');
+    assert.deepEqual(newLayer.channels, oldLayer.channels);
+  }
   for (const edit of [
     node => node.text.runs[0].text += '!',
     node => node.text.runs[0].style.fontFamily = 'Different',
@@ -172,6 +227,28 @@ async function regression() {
     await fallback({ ...data, document: doc });
   }
   await fallback(await load(writePsdUint8Array({ ...psd, engineData: undefined })));
+  // Photoshop can keep TySh and Txt2 with zero-sized, uncached text layers.
+  const empty = structuredClone(psd);
+  delete empty.children[1].imageData;
+  empty.children[1].left = empty.children[1].top = 0;
+  const uncachedBytes = writePsdUint8Array(empty);
+  const uncached = await load(uncachedBytes);
+  const uncachedCopy = await write(uncached);
+  assert.equal(uncachedCopy.reason, undefined);
+  assert.equal(uncachedCopy.psd.engineData, original.engineData);
+  assert.deepEqual(pixels(uncachedCopy.bytes), pixels(uncachedBytes));
+  for (const edit of [
+    n => n.text.runs[0].text += '!',
+    n => n.text.runs[0].style.fontFamily = 'Replaced',
+    n => n.text.runs[0].style.fontSize++,
+    n => n.frame.x++,
+    n => n.transform = { rotation: 30 },
+    n => n.source.dirty = true
+  ]) {
+    const doc = structuredClone(uncached.document);
+    edit(doc.pages[0].children[0].children[1]);
+    await fallback({ ...uncached, document: doc });
+  }
   console.log('Txt2 mapping, reordering, pixel comparison and fallback checks passed');
 }
 
@@ -199,8 +276,14 @@ if (args[0] === '--inspect') {
   assert.equal(args.length, 2, 'Usage: --inspect file.psd');
   console.log(JSON.stringify(inspectPsdTextLayout(readPsd(readFileSync(args[1]), metadata)), null, 2));
 } else {
+  const strict = args[0] === '--strict';
+  if (strict) {
+    args.shift();
+    assert.ok(args.length, '--strict requires at least one PSD sample');
+  }
   await regression();
   let preserved = 0;
   for (const file of args) if (await verifySample(file)) preserved++;
   if (args.length) console.log('Preserved ' + preserved + '/' + args.length + ' native documents');
+  if (strict) assert.equal(preserved, args.length, 'Native layout fallback during strict regression');
 }

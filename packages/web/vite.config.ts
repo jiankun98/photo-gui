@@ -14,6 +14,8 @@ export default defineConfig({
   plugins: [react()],
   resolve: {
     alias: [
+      { find: '@canvas-gui/formats-psd/importer', replacement: r('../formats/psd/src/importer.ts') },
+      { find: '@canvas-gui/formats-sketch/importer', replacement: r('../formats/sketch/src/importer.ts') },
       { find: /^@canvas-gui\/core\/schema$/, replacement: r('../core/src/schema/index.ts') },
       { find: /^@canvas-gui\/core\/compile$/, replacement: r('../core/src/compiler/index.ts') },
       { find: /^@canvas-gui\/core\/package\/browser$/, replacement: r('../core/src/package/browser.ts') },
@@ -27,5 +29,16 @@ export default defineConfig({
     ]
   },
   server: { host: true, port: 5173 },
-  build: { outDir: 'dist', emptyOutDir: true, sourcemap: true }
+  build: {
+    outDir: 'dist',
+    emptyOutDir: true,
+    sourcemap: true,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (/\/node_modules\/(acorn|css-tree|ajv|ajv-formats)\//.test(id)) return 'validators';
+        }
+      }
+    }
+  }
 });

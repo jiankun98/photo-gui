@@ -4,6 +4,10 @@
   "type": "module",
   "description": "Browser-safe Sketch .sketch importer into the unified design document model.",
   "exports": {
+    "./importer": {
+      "types": "./dist/importer.d.ts",
+      "import": "./dist/importer.js"
+    },
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"

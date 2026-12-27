@@ -6,6 +6,8 @@ const r = (p: string) => path.resolve(process.cwd(), p);
 export default defineConfig({
   resolve: {
     alias: [
+      { find: '@canvas-gui/formats-psd/importer', replacement: r('packages/formats/psd/src/importer.ts') },
+      { find: '@canvas-gui/formats-sketch/importer', replacement: r('packages/formats/sketch/src/importer.ts') },
       { find: /^@canvas-gui\/core\/schema$/, replacement: r("packages/core/src/schema/index.ts") },
       { find: /^@canvas-gui\/core\/scene$/, replacement: r("packages/core/src/scene/index.ts") },
       { find: /^@canvas-gui\/core\/compile$/, replacement: r("packages/core/src/compiler/index.ts") },
@@ -26,6 +28,7 @@ export default defineConfig({
   },
   test: {
     include: ["tests/**/*.test.ts"],
+    exclude: ["tests/examples/**", "tests/**/node_modules/**"],
     testTimeout: 60000,
     hookTimeout: 60000,
     pool: "forks"

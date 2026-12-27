@@ -1,0 +1,37 @@
+{
+  "width": 640,
+  "height": 360,
+  "background": "white",
+  "layers": [
+    {
+      "kind": "text",
+      "name": "Bilingual",
+      "text": "文字版式与节奏，Typography 的行距、标点和基线会随着段落宽度改变。中文与英文混排时，字形需要保持清晰。",
+      "font": "NotoSansSC-Regular",
+      "size": 30,
+      "color": "172A40",
+      "x": 54,
+      "y": 40,
+      "leading": 52,
+      "layout": {
+        "type": "paragraph",
+        "width": 526,
+        "height": 298
+      },
+      "styles": [
+        {
+          "end": 8
+        },
+        {
+          "end": 18,
+          "font": "Arial-BoldMT",
+          "size": 35,
+          "color": "CA3C18"
+        },
+        {
+          "end": 56
+        }
+      ]
+    }
+  ]
+}

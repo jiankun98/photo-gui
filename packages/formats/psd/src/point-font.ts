@@ -138,8 +138,11 @@ export function readPointFont(bytes: Uint8Array) {
   const capHeight = os && os.byteLength >= 90 ? os.getInt16(88) : 0;
   const latinCap = !cjk && capHeight > 0 && capHeight < units;
   const ascent = latinCap ? (units + capHeight) / (2 * units) : (cjk && typoTop) || metrics.ascent;
-  const instance = (requested?: number) => {
-    const weight = pointWeight(tables, glyphCount, requested);
+  const instance = (requested?: number, settings?: Record<string, number>) => {
+    const weight = pointWeight(tables, glyphCount, requested, settings);
+    if ((h || p) && gvar && weight?.varied && weight.design.length > 1) {
+      throw new Error('Unsupported multi-axis CJK outlines');
+    }
     // Photoshop 2026 uses the instance's h/p extrema for the CJK inner line box.
     // In the CJK variable samples the outer bottom shifts with the p descender.
     const x = weight?.x;
@@ -150,9 +153,9 @@ export function readPointFont(bytes: Uint8Array) {
     const shift = p && bottom !== undefined ? p.data.getInt16(4) - bottom : 0;
     const descent = extent > 0 ? em(-head.getInt16(38) + shift) : metrics.descent;
     if (!(ascent > 0 && descent >= 0 && innerAscent > 0 && innerDescent >= 0)) throw new Error('Invalid line metrics');
-    function glyph(cp: number) {
+    function glyph(cp: number, useLatinDigits = true) {
       let id = lookup(cp);
-      if (id && id < glyphCount && cjk && weight && gsub && cp >= 48 && cp <= 57) {
+      if (id && id < glyphCount && cjk && weight && gsub && useLatinDigits && cp >= 48 && cp <= 57) {
         if (!digits.has(cp)) digits.set(cp, localizedDigit(gsub, id));
         id = digits.get(cp)!;
       }
@@ -161,7 +164,7 @@ export function readPointFont(bytes: Uint8Array) {
       if (width < 0 || width > 65535) throw new Error('Invalid glyph advance');
       return { id, advance: em(Math.round(width)) };
     }
-    return { glyph, weight: weight?.fixed, ascent, descent, innerAscent, innerDescent };
+    return { glyph, weight: weight?.fixed, design: weight?.design, ascent, descent, innerAscent, innerDescent };
   };
   return { name, version: names.version, instance, script: cjk ? 3 : 0,
     type: tables.has('CFF ') || tables.has('CFF2') ? (cjk ? 2 : 0) : 1 };

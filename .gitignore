@@ -7,8 +7,15 @@ coverage/
 tmp/
 *.log
 
-# 本地测试、示例与验证产物
-/tests/
+# 只纳入测试源码和明确选定的测试资源，保留本地设计文件与字体的忽略规则
+/tests/*
+!/tests/*.test.ts
+!/tests/helpers/
+/tests/helpers/*
+!/tests/helpers/*.ts
+!/tests/fixtures/
+/tests/fixtures/*
+!/tests/fixtures/RenderTest.ttf
 /examples/
 /artifacts/
 

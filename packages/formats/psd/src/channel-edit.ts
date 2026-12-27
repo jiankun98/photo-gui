@@ -1,0 +1,220 @@
+import { getLayerImageData, readPsd, writePsdUint8Array, type Layer, type Psd, type PixelData } from 'ag-psd';
+import { zlibSync } from 'fflate';
+import { ensureReaderHooks } from './importer.js';
+import { composeHighDepth, composeLayersRgba, nativeChannels, replaceColorModeDataSection, supportsBlend } from './native-rebuild.js';
+import { setMerged } from './icc-channels.js';
+
+export interface Plane {
+  readonly width: number;
+  readonly height: number;
+  /** Native units. CMYK uses increasing ink, alpha and mask use increasing coverage. */
+  readonly data: Uint8Array | Uint16Array | Float32Array;
+}
+
+export type ChannelEdit = {
+  layerId: number;
+  channel: 'red' | 'green' | 'blue' | 'cyan' | 'magenta' | 'yellow' | 'black' | 'alpha' | 'mask';
+  edit: (plane: Plane) => void;
+} | {
+  layerId: number;
+  /** Edit an embedded, full-size, untransformed PSD/PSB and refresh all its instances. */
+  embedded: ChannelEdit[];
+};
+
+export interface ChannelEditOptions {
+  edits: readonly ChannelEdit[];
+  psb?: boolean;
+  /** No files are opened by this API. Supply known external IDs to diagnose broken links. */
+  availableLinks?: ReadonlySet<string>;
+}
+
+function pixels(w: number, h: number) {
+  if (!(w > 0 && h > 0 && w * h <= 16000000)) throw Error('Invalid or excessive native plane dimensions');
+}
+
+function encode(data: Plane['data'], invert: boolean, width: number) {
+  const bytes = new Uint8Array(data.byteLength), view = new DataView(bytes.buffer);
+  for (let i = 0; i < data.length; i++) {
+    const v = data[i];
+    if (data instanceof Float32Array) view.setFloat32(i * 4, v);
+    else if (data instanceof Uint16Array) view.setUint16(i * 2, invert ? 65535 - v : v);
+    else bytes[i] = invert ? 255 - v : v;
+  }
+  if (data instanceof Float32Array) {
+    // Photoshop expects ZIP prediction for HDR planes. Shuffle each row by
+    // byte significance before delta coding, restarting at the next row.
+    const row = new Uint8Array(width * 4);
+    for (let p = 0; p < bytes.length; p += row.length) {
+      for (let b = 0; b < 4; b++) for (let x = 0; x < width; x++) row[b * width + x] = bytes[p + 4 * x + b];
+      bytes[p] = row[0];
+      for (let i = 1; i < row.length; i++) bytes[p + i] = row[i] - row[i - 1];
+    }
+  }
+  return zlibSync(bytes);
+}
+
+function patch(layer: Layer, op: Extract<ChannelEdit, { channel: string }>) {
+  const raw = layer.rawData;
+  const mask = op.channel === 'mask';
+  const rect = mask ? layer.mask : layer;
+  if (!raw || !rect || (mask ? layer.realMask || layer.mask?.fromVectorData :
+      layer.text || layer.placedLayer || layer.children || layer.vectorFill || layer.adjustment))
+    throw Error('Expected an editable raster channel at ID ' + op.layerId);
+  const names = raw.colorMode === 4 ? ['cyan', 'magenta', 'yellow', 'black'] : ['red', 'green', 'blue'];
+  const id = mask ? -2 : op.channel === 'alpha' ? -1 : names.indexOf(op.channel);
+  if (id === -1 && op.channel !== 'alpha') throw Error('Channel does not match document mode');
+  const channels = raw.channels.filter(c => c.id === id);
+  if (channels.length !== 1 || !channels[0].data?.length) throw Error('Missing or duplicate channel ' + op.channel);
+  const channel = channels[0], width = rect.right! - rect.left!, height = rect.bottom! - rect.top!;
+  pixels(width, height);
+  // Remap just this plane into the red slot. Do not invoke device-CMYK conversion.
+  const decoded = getLayerImageData({ left: 0, top: 0, right: width, bottom: height, rawData: {
+    ...raw, colorMode: 3, channels: [{ ...channel, id: 0 }]
+  } });
+  if (!decoded) throw Error('Unreadable native channel');
+  const count = width * height;
+  const data = raw.bitsPerChannel === 32 ? new Float32Array(count) :
+    raw.bitsPerChannel === 16 ? new Uint16Array(count) : new Uint8Array(count);
+  const invert = raw.colorMode === 4 && id >= 0;
+  const max = raw.bitsPerChannel === 16 ? 65535 : 255;
+  for (let i = 0; i < count; i++) data[i] = invert ? max - decoded.data[4 * i] : decoded.data[4 * i];
+  if (op.edit.constructor.name === 'AsyncFunction') throw Error('Channel edits must be synchronous');
+  const result: unknown = op.edit({ width, height, data });
+  if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
+    void Promise.resolve(result).catch(() => undefined);
+    throw Error('Channel edits must be synchronous');
+  }
+  if (data.length !== count || (data instanceof Float32Array &&
+      data.some(v => !Number.isFinite(v) || (id < 0 && (v < 0 || v > 1))))) throw Error('Invalid native channel samples');
+  channel.data = encode(data, invert, width);
+  channel.compression = data instanceof Float32Array ? 3 : 2;
+}
+
+// CMYK planes in a PSD are inverted. Blend them as additive components in
+// two passes with identical transparency. The second pass carries K in R.
+function composite(doc: Psd) {
+  const { width, height, children = [], bitsPerChannel: bits, colorMode } = doc;
+  function render(layers: Layer[]): PixelData {
+    return { width, height, data: bits === 8 ? composeLayersRgba(layers, width, height) :
+      composeHighDepth(layers, width, height, bits!) };
+  }
+  if (colorMode === 3) return { image: render(children) };
+  function project(layer: Layer, black: boolean): Layer {
+    const raw = layer.rawData;
+    if (layer.children) return { ...layer, children: layer.children.map(l => project(l, black)) };
+    if (!raw) return layer;
+    return { ...layer, rawData: { ...raw, colorMode: 3, channels: raw.channels
+      .filter(c => c.id < 0 || (black ? c.id === 3 : c.id < 3)).map(c => c.id === 3 ? { ...c, id: 0 } : c) } };
+  }
+  const cmy = render(children.map(l => project(l, false))).data;
+  const k = render(children.map(l => project(l, true))).data;
+  const inks = bits === 16 ? new Uint16Array(cmy.length) : new Uint8Array(cmy.length);
+  const max = bits === 16 ? 65535 : 255;
+  for (let i = 0; i < cmy.length; i += 4) {
+    if (cmy[i + 3] !== max) throw Error('CMYK channel edits require an opaque composite');
+    for (let c = 0; c < 3; c++) inks[i + c] = max - cmy[i + c];
+    inks[i + 3] = max - k[i];
+  }
+  return { inks };
+}
+
+function updateCache(layer: Layer, image: PixelData) {
+  const placed = layer.placedLayer!, raw = layer.rawData;
+  const { width, height, data } = image;
+  const { left: x = 0, top: y = 0 } = layer;
+  const corners = [x, y, x + width, y, x + width, y + height, x, y + height];
+  // Photoshop and ag-psd both emit an identity 4x4 warp mesh for unwarped instances.
+  const warp = placed.warp, points = warp?.customEnvelopeWarp?.meshPoints;
+  const identity = !warp || warp.style === 'none' || (warp.style === 'custom' && !warp.value &&
+    !warp.perspective && !warp.perspectiveOther && warp.uOrder === 4 && warp.vOrder === 4 && points?.length === 16 &&
+    points.every((p, i) => Math.abs(p.x - width * (i % 4) / 3) < 1e-6 && Math.abs(p.y - height * Math.floor(i / 4) / 3) < 1e-6));
+  if (!raw || placed.external || placed.filter || !identity ||
+      layer.right !== x + width || layer.bottom !== y + height ||
+      [placed.transform, placed.nonAffineTransform].some(t => t && (t.length !== 8 || t.some((v, i) => v !== corners[i]))))
+    throw Error('Embedded image requires full-size, axis-aligned instances without filters or warps');
+  for (let c = 0; c < 4; c++) {
+    const channel = raw.channels.find(ch => ch.id === (c === 3 ? -1 : c));
+    const plane = data instanceof Float32Array ? new Float32Array(width * height) :
+      data instanceof Uint16Array ? new Uint16Array(width * height) : new Uint8Array(width * height);
+    for (let i = 0; i < plane.length; i++) plane[i] = data[i * 4 + c];
+    if (!channel) {
+      if (c === 3 && plane.every(v => v === (data instanceof Float32Array ? 1 : data instanceof Uint16Array ? 65535 : 255))) continue;
+      throw Error('Missing smart object cache plane');
+    }
+    channel.data = encode(plane, false, width);
+    channel.compression = plane instanceof Float32Array ? 3 : 2;
+  }
+}
+
+function rebuild(input: Uint8Array, options: ChannelEditOptions, warnings: Set<string>, depth: number) {
+  if (depth > 3 || !options.edits.length) throw Error('Invalid edit depth or empty edit list');
+  const psb = options.psb ?? (input[5] === 2);
+  const doc = readPsd(input, { useRawData: true, skipThumbnail: true, skipCompositeImageData: true,
+    totalMemoryLimit: 512 * 1024 * 1024 });
+  const bits = doc.bitsPerChannel!, mode = doc.colorMode!;
+  if (!(mode === 3 && [8, 16, 32].includes(bits) || mode === 4 && [8, 16].includes(bits)) ||
+      doc.channels! > mode + 1 || doc.imageResources?.alphaChannelNames?.length)
+    throw Error('Unsupported native color mode, bit depth or extra channels');
+  if (!psb && (doc.width > 30000 || doc.height > 30000)) throw Error('Canvas requires PSB');
+  pixels(doc.width, doc.height);
+  const layers: Layer[] = [];
+  function visit(layer: Layer, level: number) {
+    if (level > 32) throw Error('Excessive layer nesting');
+    layers.push(layer);
+    const raw = layer.rawData;
+    if (raw) {
+      const ids = raw.channels.map(c => c.id);
+      if (ids.some(id => id < -3 || id >= mode) || new Set(ids).size !== ids.length)
+        throw Error('Unexpected or duplicate layer channel at ' + layer.name);
+      const converted = nativeChannels(layer, raw, psb);
+      if (!converted) throw Error('Cannot preserve encoded channel table');
+      layer.rawData = converted;
+    }
+    for (const rect of [layer, layer.mask]) {
+      if (rect && rect.right! > rect.left! && rect.bottom! > rect.top!) pixels(rect.right! - rect.left!, rect.bottom! - rect.top!);
+    }
+    if (layer.adjustment || layer.effects || layer.realMask || layer.vectorMask || layer.mask?.userMaskFeather || layer.mask?.positionRelativeToLayer ||
+        !supportsBlend(layer.blendMode ?? 'normal'))
+      warnings.add('Approximate merged preview for layer ' + (layer.name ?? layer.id));
+    const placed = layer.placedLayer;
+    if (placed) {
+      const link = doc.linkedFiles?.find(f => f.id === placed.id);
+      if (!link) throw Error('Missing smart object record ' + placed.id);
+      if (placed.external || link.linkedFile) {
+        if (!options.availableLinks?.has(placed.id)) warnings.add((options.availableLinks ? 'Missing' : 'Unchecked') +
+          ' external link ' + placed.id + ' (' + link.name + ')');
+      }
+    }
+    layer.children?.forEach(l => visit(l, level + 1));
+  }
+  doc.children?.forEach(l => visit(l, 0));
+  const seen = new Set<string>();
+  for (const op of options.edits) {
+    const matches = layers.filter(l => l.id === op.layerId);
+    if (!Number.isSafeInteger(op.layerId) || op.layerId <= 0 || matches.length !== 1) throw Error('Unknown or ambiguous layer ID ' + op.layerId);
+    const layer = matches[0];
+    if ('channel' in op) { patch(layer, op); continue; }
+    const id = layer.placedLayer?.id, link = doc.linkedFiles?.find(f => f.id === id);
+    if (!id || !link?.data || link.linkedFile || seen.has(id) || mode !== 3)
+      throw Error('Expected a unique embedded RGB PSD or PSB');
+    seen.add(id);
+    const nested = rebuild(link.data, { edits: op.embedded, availableLinks: options.availableLinks }, warnings, depth + 1);
+    if (!nested.image || nested.bits !== bits) throw Error('Embedded color mode or depth mismatch');
+    link.data = nested.bytes;
+    for (const instance of layers) if (instance.placedLayer?.id === id) updateCache(instance, nested.image);
+  }
+  const { image, inks } = composite(doc);
+  doc.imageData = image;
+  let bytes = writePsdUint8Array(doc, { psb, generateThumbnail: false });
+  if (inks) bytes = setMerged(bytes, inks, mode, psb);
+  const length = new DataView(input.buffer, input.byteOffset, input.byteLength).getUint32(26);
+  if (length) bytes = replaceColorModeDataSection(bytes, input.subarray(26, 30 + length));
+  return { bytes, image, bits };
+}
+
+export function editPsdChannels(input: Uint8Array, options: ChannelEditOptions) {
+  ensureReaderHooks();
+  const warnings = new Set<string>();
+  const { bytes } = rebuild(input, options, warnings, 0);
+  return { bytes, warnings: [...warnings] };
+}

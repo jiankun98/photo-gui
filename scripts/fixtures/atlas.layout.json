@@ -1,0 +1,188 @@
+{
+  "width": 1000,
+  "height": 1180,
+  "layers": [
+    {
+      "kind": "rect",
+      "name": "Paper",
+      "x": 0,
+      "y": 0,
+      "width": 1000,
+      "height": 1180,
+      "color": "FAF6E9"
+    },
+    {
+      "kind": "rect",
+      "name": "Left rule",
+      "x": 48,
+      "y": 52,
+      "width": 7,
+      "height": 1076,
+      "color": "CD411D"
+    },
+    {
+      "kind": "rect",
+      "name": "Column",
+      "x": 735,
+      "y": 52,
+      "width": 209,
+      "height": 1076,
+      "color": "172A40"
+    },
+    {
+      "kind": "rect",
+      "name": "Divider",
+      "x": 90,
+      "y": 299,
+      "width": 600,
+      "height": 3,
+      "color": "172A40"
+    },
+    {
+      "kind": "rect",
+      "name": "Footer rule",
+      "x": 90,
+      "y": 1034,
+      "width": 600,
+      "height": 2,
+      "color": "172A40"
+    },
+    {
+      "kind": "text",
+      "name": "Index",
+      "text": "TYPE ATLAS     /     03",
+      "font": "Arial-BoldMT",
+      "size": 19,
+      "x": 90,
+      "y": 81,
+      "color": "CD411D"
+    },
+    {
+      "kind": "text",
+      "name": "Display",
+      "text": "FORM",
+      "font": "Arial-BoldMT",
+      "size": 162,
+      "x": 80,
+      "y": 225,
+      "color": "172A40"
+    },
+    {
+      "kind": "text",
+      "name": "Subhead",
+      "text": "字形与节奏     /     Typography",
+      "font": "NotoSansSC-Regular",
+      "size": 26,
+      "x": 90,
+      "y": 272,
+      "color": "50687A"
+    },
+    {
+      "kind": "text",
+      "name": "Mixed",
+      "text": "Type meets form",
+      "font": "ArialMT",
+      "size": 42,
+      "x": 90,
+      "y": 391,
+      "color": "172A40",
+      "styles": [
+        {
+          "end": 5
+        },
+        {
+          "end": 10,
+          "font": "Arial-BoldMT",
+          "size": 63,
+          "tracking": 65,
+          "color": "CA3C18"
+        },
+        {
+          "end": 15
+        }
+      ]
+    },
+    {
+      "kind": "text",
+      "name": "Paragraph",
+      "text": "The rhythm of a line changes as the measure narrows. A paragraph holds its shape while the words flow from line to line.",
+      "font": "ArialMT",
+      "size": 28,
+      "x": 92,
+      "y": 435,
+      "color": "172A40",
+      "layout": {
+        "type": "paragraph",
+        "width": 532,
+        "height": 185
+      }
+    },
+    {
+      "kind": "text",
+      "name": "Vertical",
+      "text": "文字排版研究",
+      "font": "NotoSansSC-Regular",
+      "size": 66,
+      "x": 840,
+      "y": 115,
+      "color": "FAF6E9",
+      "layout": {
+        "type": "vertical"
+      }
+    },
+    {
+      "kind": "text",
+      "name": "Arc",
+      "text": "ORBITAL",
+      "font": "Arial-BoldMT",
+      "size": 63,
+      "x": 110,
+      "y": 774,
+      "color": "CD411D",
+      "layout": {
+        "type": "arc",
+        "bend": 22
+      }
+    },
+    {
+      "kind": "text",
+      "name": "Arabic",
+      "text": "اللغة العربية  ٢٠٢٦",
+      "font": "ArialMT",
+      "size": 38,
+      "x": 94,
+      "y": 870,
+      "color": "172A40"
+    },
+    {
+      "kind": "text",
+      "name": "Thai",
+      "text": "ตัวอักษรไทย  2569",
+      "font": "Tahoma",
+      "size": 33,
+      "x": 94,
+      "y": 940,
+      "color": "172A40"
+    },
+    {
+      "kind": "text",
+      "name": "Variable",
+      "text": "AXES   0123456789",
+      "font": "Bahnschrift-Regular",
+      "size": 31,
+      "x": 94,
+      "y": 1002,
+      "color": "50687A"
+    },
+    {
+      "kind": "text",
+      "name": "Edition",
+      "text": "EDITION    03    /    2026",
+      "font": "ArialMT",
+      "size": 19,
+      "x": 92,
+      "y": 1090,
+      "color": "172A40"
+    }
+  ]
+}

@@ -15,3 +15,7 @@ pnpm web:typecheck
 pnpm web:build
 pnpm web:preview
 ```
+
+首屏只加载文件选择界面。选择文件后加载编辑器、校验器和对应的格式导入模块，渲染导出时再加载 snapdom。打开失败时保留上一份文件的编辑会话。
+
+先执行 `pnpm build` 和 `pnpm web:build`，再用 `pnpm web:verify` 启动本地回环服务器和无头浏览器。脚本检查首屏实际请求的 JS 总量低于 300 kB，单个 JS 文件不超过 500 kB，并验证按需加载、PSD/PSB、Sketch、Figma JSON、撤销与重做、损坏输入、PNG 像素和 CGPKG 重开结果。可用 `node scripts/verify-web.mjs path/to/local.psd` 追加本地文件打开检查。

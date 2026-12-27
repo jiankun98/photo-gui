@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Photoshop 实机视觉对照</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#183046;background:#f6f5f0;font:15px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+main{max-width:1340px;padding:24px 4vw 32px;margin:auto}header,nav,footer,.tools{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header{justify-content:space-between}h1{font-size:26px;letter-spacing:-.04em;line-height:1.3;margin:0}
+#version,small{color:#526675;font-size:13px}nav{margin:18px 0 14px;gap:6px}
+button,select{cursor:pointer;font:inherit;background:white;color:inherit;padding:7px 13px;border:1px solid #c7cecd;border-radius:6px}
+button[aria-pressed=true]{color:white;background:#183046;border-color:#183046}select{margin-left:8px;max-width:100%}
+:focus-visible{outline:3px solid #e87f48}section{display:grid;grid-template-columns:minmax(0,1fr) 268px;gap:24px}
+#scroll{background:#e3e5df;overflow:auto;border-radius:6px;max-height:68vh}
+figure{margin:auto;position:relative;isolation:isolate;overflow:hidden;cursor:ew-resize;touch-action:pan-y;--x:50%}
+img{display:block;width:100%;user-select:none}#b{position:absolute;inset:0;clip-path:inset(0 0 0 var(--x))}
+figure:after{position:absolute;content:"";top:0;height:100%;left:var(--x);width:2px;background:#ef582a;box-shadow:0 0 0 1px #fff7}
+figure.diff{cursor:default;filter:brightness(12)}figure.diff #b{clip-path:none;mix-blend-mode:difference}figure.diff:after{display:none}
+footer{margin-top:12px;color:#2f5361;font-size:14px}input{flex:1;min-width:50px;accent-color:#da5327}
+.tools{gap:8px;margin-bottom:20px}aside{padding:4px 0}#size{color:#536d76;font-variant-numeric:tabular-nums}
+dl{margin:14px 0 20px;border-top:1px solid #ccd3cf}dl div{display:flex;justify-content:space-between;padding:11px 0;align-items:baseline;border-bottom:1px solid #ccd3cf}
+dd{margin:0;font:600 20px/1.35 "Segoe UI",sans-serif;font-variant-numeric:tabular-nums}p{margin:10px 0 16px}#help{color:#a23d1d;margin:0 0 12px}
+@media(max-width:780px){section{grid-template-columns:100%;gap:6px}select{margin:5px 0 0;width:100%}h1{font-size:23px}main{padding:18px 4vw}#scroll{max-height:55vh}}
+</style>
+<main>
+<header><h1>Photoshop 实机视觉对照</h1><span id="version"></span></header>
+<nav aria-label="测试类别"><select aria-label="对照样稿" id="sample"></select></nav>
+<section>
+<div>
+<div id="scroll"><figure id="frame"><img id="a" draggable="false" alt="左侧参考图"><img id="b" draggable="false" alt="右侧输出图"></figure></div>
+<footer><span id="left"></span><input type="range" id="split" aria-label="分隔线位置" value="50"><span id="right"></span></footer>
+</div>
+<aside>
+<div class="tools"><button id="diff" aria-pressed="false">差异 ×12</button><button id="zoom" aria-pressed="false">原始尺寸</button></div>
+<p id="help" hidden>黑色表示相同。通道差值放大 12 倍显示，统计数字仍为原始值。</p>
+<span id="size"></span>
+<dl aria-live="polite">
+<div><dt>差异像素</dt><dd id="changed"></dd></div>
+<div><dt>平均绝对误差</dt><dd id="mae"></dd></div>
+<div><dt>最大通道差</dt><dd id="max"></dd></div>
+<div><dt>通道差超过 4 的像素</dt><dd id="over4"></dd></div>
+</dl>
+<p id="note"></p>
+<small>拖动分隔线比较两侧图像。平均值按每个像素的 RGB 三个通道计算，范围为 0–255。该值不代表印刷色差 ΔE。高位深数据另由原始通道检测。</small>
+</aside>
+</section>
+</main>
+<script>
+const {rows,images,version}=/*RESULTS*/null;
+const el=id=>document.getElementById(id);
+const frame=el('frame'), sample=el('sample'), split=el('split');
+const buttons=[...new Set(rows.map(row=>row.category))].map(label=>{
+  const button=document.createElement('button');
+  button.textContent=label;
+  sample.before(button);
+  return button;
+});
+el('version').textContent='Windows　/　Photoshop '+version+'　/　'+rows.length+' 个视图';
+const pressed=id=>el(id).getAttribute('aria-pressed')==='true';
+function sizing(){
+  const row=rows[sample.value];
+  frame.style.width=row.width+'px';
+  frame.style.maxWidth=pressed('zoom')?'none':'min(100%, '+(row.width/row.height*68)+'vh)';
+}
+function display(){
+  const row=rows[sample.value];
+  for(const id of ['a','b']) el(id).src=images[row[id]];
+  for(const id of ['changed','over4','max']) el(id).textContent=row[id].toLocaleString('zh-CN');
+  el('mae').textContent=row.mae===0?'0':row.mae.toFixed(6);
+  for(const id of ['left','right','note']) el(id).textContent=row[id];
+  el('size').textContent=row.width+' × '+row.height+' px';
+  el('scroll').scrollTo(0,0);
+  sizing();
+}
+function category(btn){
+  sample.replaceChildren();
+  buttons.forEach(b=>b.setAttribute('aria-pressed',String(b===btn)));
+  rows.forEach((r,i)=>{if(r.category===btn.textContent)sample.add(new Option(r.title,String(i)))});
+  display();
+}
+buttons.forEach(b=>{
+  b.onclick=()=>category(b);
+});
+sample.onchange=display;
+for(const id of ['diff','zoom'])el(id).onclick=()=>{
+  el(id).setAttribute('aria-pressed',String(!pressed(id)));
+  frame.classList.toggle('diff',pressed('diff'));
+  split.disabled=pressed('diff');
+  el('help').hidden=!pressed('diff');
+  sizing();
+};
+split.oninput=()=>frame.style.setProperty('--x',split.value+'%');
+function slide(e){
+  if(split.disabled)return;
+  const rect=frame.getBoundingClientRect();
+  split.value=100*(e.clientX-rect.left)/rect.width;
+  split.oninput();
+}
+frame.onpointerdown=e=>{frame.setPointerCapture(e.pointerId);slide(e)};
+frame.onpointermove=e=>{if(e.buttons)slide(e)};
+category(buttons[0]);
+</script></html>
