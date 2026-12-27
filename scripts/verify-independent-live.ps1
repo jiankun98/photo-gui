@@ -17,7 +17,7 @@ function Invoke-NodeCheck {
 Invoke-NodeCheck "$PSScriptRoot/make-independent-type.mjs" "$root/type" $Fonts
 Invoke-NodeCheck "$PSScriptRoot/make-independent-icc.mjs" $Profiles $Controls "$root/icc"
 Invoke-NodeCheck "$PSScriptRoot/make-icc-blend.mjs" $Profiles "$root/blend"
-Invoke-NodeCheck "$PSScriptRoot/check-independent-browser.mjs" "$root/type" $Profiles "$root/icc" $Fonts
+Invoke-NodeCheck "$PSScriptRoot/check-independent-browser.mjs" "$root/type" $Profiles "$root/icc" $Fonts "$root/blend"
 
 & "$PSScriptRoot/verify-psd-p3-live.ps1" -Create -OutDir "$root/master"
 Invoke-NodeCheck "$PSScriptRoot/../packages/agent/dist/cli/main.js" photoshop --layout "$PSScriptRoot/fixtures/bilingual.layout.json" --output "$root/master/Bilingual.psd"

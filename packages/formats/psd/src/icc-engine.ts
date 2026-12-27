@@ -12,6 +12,8 @@ export interface IccOptions {
   flatten?: boolean;
   /** Opt in for normal RGB8 text over opaque backdrops. */
   compensateTextEdges?: boolean;
+  /** Preserve appearance of normal, multiply and screen layers over an opaque RGB8 base. */
+  compensateBlends?: boolean;
   /** Refine RGB8 to CMYK8 quantization for graphics using a small palette. */
   refineInks?: boolean;
   /** Browser bundlers can supply the emitted lcms.wasm URL. */

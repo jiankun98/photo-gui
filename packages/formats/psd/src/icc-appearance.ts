@@ -67,88 +67,113 @@ export function inkRounding(engine: IccEngine) {
   };
 }
 
-// ICC transforms are nonlinear. For normal text drawn over an opaque base,
-// transform the original composited edge, then solve for the unassociated
-// color in the destination space. Never modify alpha, TySh or the backdrop.
-export function textEdges(engine: IccEngine, width: number, height: number) {
-  const src = new Uint8Array(width * height * engine.from);
-  const dst = new Uint8Array(width * height * engine.to);
+// With a fixed backdrop these blend functions are affine in the foreground.
+// ICC samples use increasing ink in CMYK, so multiply and screen exchange roles.
+function coefficients(mode: Layer['blendMode'], inks: boolean) {
+  if (!mode || mode === 'normal') return { offset: 0, slope: (_bg: number) => 1 };
+  if ((mode === 'multiply') !== inks) return { offset: 0, slope: (bg: number) => bg / 255 };
+  return { offset: 1, slope: (bg: number) => 1 - bg / 255 };
+}
+
+export function layerAppearance(engine: IccEngine, width: number, height: number, blends: boolean) {
+  const { from, to } = engine;
+  const src = new Uint8Array(width * height * from);
+  const dst = new Uint8Array(width * height * to);
   const covered = new Uint8Array(width * height);
   return (layer: Layer, input: Samples, output: Samples) => {
     if (layer.hidden) return;
+    const mode = layer.blendMode ?? 'normal';
+    const opacity = (layer.opacity ?? 1) * (layer.fillOpacity ?? 1);
     if (layer.children || layer.clipping || layer.mask || layer.realMask || layer.vectorMask ||
-        (layer.blendMode && layer.blendMode !== 'normal') || (layer.opacity ?? 1) !== 1 ||
-        (layer.fillOpacity ?? 1) !== 1) throw Error('Edge correction requires normal, unmasked layers at full opacity');
+        (mode !== 'normal' && !(blends && (mode === 'multiply' || mode === 'screen'))) ||
+        (!blends && opacity !== 1)) throw Error('Unsupported blend, mask or opacity for appearance correction');
     const pixels = getLayerImageData(layer);
     if (!pixels) throw Error('Missing alpha plane');
+    const source = coefficients(mode, false), target = coefficients(mode, to === 4);
+    const alpha = (i: number) => pixels.data[4 * i + 3] * opacity / 255;
+    const composite = (bg: number, fg: number, a: number) =>
+      Math.round(bg * (1 - a) + (target.offset * bg + target.slope(bg) * fg) * a);
+
+    // Process each layer in bounded batches. No two samples in a layer share a pixel.
     const edges: number[] = [];
-    const { from, to } = engine;
+    function flush() {
+      if (!edges.length) return;
+      const colors = new Uint8Array(edges.length / 2 * from);
+      for (let j = 0; j < edges.length; j += 2) {
+        const p = edges[j] * from;
+        colors.set(src.subarray(p, p + from), j / 2 * from);
+      }
+      const converted = engine.convert(colors);
+      const proposed = new Uint8Array(converted.length);
+      const best = new Uint8Array(converted.length);
+      const errors = new Float64Array(edges.length / 2).fill(Infinity);
+      // Compare the unmodified result with progressively stronger corrections.
+      // Legacy text-only compensation interpolates toward paper, as before.
+      const factors = blends ? [0, 1, 0.75, 0.5, 0.25] : to === 4 ? [1, 0.75, 0.5, 0.25, 0] : [1];
+      for (const factor of factors) {
+        const trial = new Uint8Array(converted.length);
+        for (let j = 0; j < edges.length; j += 2) {
+          const p = edges[j], i = edges[j + 1], a = alpha(i);
+          for (let c = 0; c < to; c++) {
+            const bg = dst[p * to + c], k = j / 2 * to + c;
+            const original = output[i * to + c], slope = target.slope(bg);
+            const mixed = bg + (converted[k] - bg) / a;
+            const fg = slope ? (mixed - target.offset * bg) / slope : original;
+            proposed[k] = Math.round(Math.max(0, Math.min(255, fg)) * factor + (blends ? original * (1 - factor) : 0));
+            trial[k] = composite(bg, proposed[k], a);
+          }
+        }
+        const prediction = engine.convert(trial, true);
+        for (let i = 0; i < errors.length; i++) {
+          let peak = 0, total = 0;
+          for (let c = 0; c < from; c++) {
+            const delta = Math.abs(prediction[i * from + c] - colors[i * from + c]);
+            peak = Math.max(peak, delta);
+            total += delta;
+          }
+          const score = peak * 4 + total;
+          if (score >= errors[i]) continue;
+          errors[i] = score;
+          for (let c = 0; c < to; c++) best[i * to + c] = proposed[i * to + c];
+        }
+      }
+      for (let j = 0; j < edges.length; j += 2) {
+        const p = edges[j], i = edges[j + 1], a = alpha(i);
+        for (let c = 0; c < to; c++) {
+          const k = p * to + c, v = best[j / 2 * to + c];
+          output[i * to + c] = v;
+          dst[k] = composite(dst[k], v, a);
+        }
+      }
+      edges.length = 0;
+    }
     for (let i = 0; i < input.length / from; i++) {
       const x = (layer.left ?? 0) + i % pixels.width;
       const y = (layer.top ?? 0) + Math.floor(i / pixels.width);
-      const a = pixels.data[i * 4 + 3];
+      const a = alpha(i);
       if (x < 0 || y < 0 || x >= width || y >= height || !a) continue;
       const p = y * width + x;
-      if (a === 255) covered[p] = 1;
-      if (!covered[p]) continue;
-      for (let c = 0; c < from; c++) {
-        const k = p * from + c;
-        src[k] = Math.round((input[i * from + c] * a + src[k] * (255 - a)) / 255);
-      }
-      if (a < 255 && layer.text) {
-        edges.push(p, i);
+      const opaque = a === 1 && mode === 'normal';
+      if (opaque) covered[p] = 1;
+      if (!covered[p]) {
+        if (blends) throw Error('Blend correction requires an opaque backdrop');
         continue;
       }
-      for (let c = 0; c < to; c++) {
-        const k = p * to + c;
-        dst[k] = Math.round((output[i * to + c] * a + dst[k] * (255 - a)) / 255);
+      for (let c = 0; c < from; c++) {
+        const k = p * from + c, bg = src[k];
+        const mixed = source.offset * bg + source.slope(bg) * input[i * from + c];
+        src[k] = Math.round(mixed * a + bg * (1 - a));
       }
-    }
-    if (!edges.length) return;
-    const colors = new Uint8Array(edges.length / 2 * from);
-    for (let j = 0; j < edges.length; j += 2) {
-      const p = edges[j] * from;
-      colors.set(src.subarray(p, p + from), j / 2 * from);
-    }
-    const converted = engine.convert(colors);
-    // When the inverse would require negative ink, independently clamping
-    // channels can leave a large cast. Compare the nearest feasible solutions
-    // in the source color space without increasing the alpha or total ink.
-    const proposed = new Uint8Array(converted.length);
-    const best = new Uint8Array(converted.length);
-    const errors = new Float64Array(edges.length / 2).fill(Infinity);
-    for (const factor of to === 4 ? [1, 0.75, 0.5, 0.25, 0] : [1]) {
-      const composite = new Uint8Array(converted.length);
-      for (let j = 0; j < edges.length; j += 2) {
-        const p = edges[j], i = edges[j + 1], a = pixels.data[i * 4 + 3];
+      if (!opaque && (blends || layer.text)) {
+        edges.push(p, i);
+        if (edges.length >= 65536) flush();
+      } else {
         for (let c = 0; c < to; c++) {
-          const bg = dst[p * to + c], k = j / 2 * to + c;
-          const foreground = bg + (converted[k] - bg) * 255 / a;
-          proposed[k] = Math.round(Math.max(0, Math.min(255, foreground)) * factor);
-          composite[k] = Math.round((proposed[k] * a + bg * (255 - a)) / 255);
+          const k = p * to + c;
+          dst[k] = composite(dst[k], output[i * to + c], a);
         }
       }
-      const prediction = engine.convert(composite, true);
-      for (let i = 0; i < errors.length; i++) {
-        let peak = 0, total = 0;
-        for (let c = 0; c < from; c++) {
-          const delta = Math.abs(prediction[i * from + c] - colors[i * from + c]);
-          peak = Math.max(peak, delta);
-          total += delta;
-        }
-        const score = peak * 4 + total;
-        if (score >= errors[i]) continue;
-        errors[i] = score;
-        for (let c = 0; c < to; c++) best[i * to + c] = proposed[i * to + c];
-      }
     }
-    for (let j = 0; j < edges.length; j += 2) {
-      const p = edges[j], i = edges[j + 1], a = pixels.data[i * 4 + 3];
-      for (let c = 0; c < to; c++) {
-        const k = p * to + c, bg = dst[k], v = best[j / 2 * to + c];
-        output[i * to + c] = v;
-        dst[k] = Math.round((v * a + bg * (255 - a)) / 255);
-      }
-    }
+    flush();
   };
 }

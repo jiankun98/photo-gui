@@ -143,9 +143,11 @@ export function composeShaped(text: LayerTextData, fragments: Fragment[], index:
   const { path, width, height, vertical, along, length } = geometry(layout, text);
 
   const ratio = (fragments[0].style.leading ?? fragments[0].style.fontSize! * 1.2) / fragments[0].style.fontSize!;
-  text.antiAlias = fragments.some(f => f.style.font?.script === 3) ? 'sharp' : 'crisp';
-  text.paragraphStyle = { ...text.paragraphStyle, everyLineComposer: false, autoLeading: ratio, leadingType: 1 };
   const curve = layout.type === 'curve', box = layout.type === 'paragraph';
+  // Keep sharp for CJK point text to avoid a Photoshop compatibility warning.
+  text.antiAlias = !box && fragments.some(f => f.style.font?.script === 3) ? 'sharp' : 'crisp';
+  text.paragraphStyle = { ...text.paragraphStyle, everyLineComposer: false, autoLeading: ratio, leadingType: 1 };
+
   const runs = fragments.map(f => {
     const color = f.style.fillColor ?? { r: 0, g: 0, b: 0 };
     if (!('r' in color) || !f.shaped) throw Error('Expected RGB shaped font');
@@ -228,11 +230,15 @@ export function composeShaped(text: LayerTextData, fragments: Fragment[], index:
               if (vertical) return [tx + a, ty + distance + b - (run.face.ascent - 0.76) * run.size];
               if (bend && lineWidth) {
                 const angle = ((pen + a) / lineWidth - 0.5) * bend;
-                const radius = lineWidth / bend;
-                const center = (ascent + descent) / 2;
+                // The undeformed line is the inner chord. The glyphs extend
+                // outward from its lower (positive) or upper (negative) edge.
+                const radius = lineWidth / (2 * Math.sin(bend / 2));
+                const center = bend > 0 ? descent : ascent;
                 return [tx + x + lineWidth / 2 + (radius - b + center) * Math.sin(angle),
                   ty + center + radius * Math.cos(bend / 2) - (radius - b + center) * Math.cos(angle)];
               }
+              // Snap the preview baseline only. Keep subpixel coordinates in Txt2.
+              if (!curve) return [tx + baseX + a, Math.round(ty + baseY) + b];
               return [tx + baseX + a * loc.cos - b * loc.sin, ty + baseY + b * loc.cos + a * loc.sin];
             });
           }

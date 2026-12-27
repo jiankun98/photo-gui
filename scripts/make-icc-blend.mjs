@@ -33,6 +33,6 @@ for (const [index, blendMode] of ['normal', 'multiply', 'screen'].entries()) {
 const src = writePsdUint8Array({ width, height, imageData, children, imageResources: { iccProfile: profile('Atlas') } });
 writeFileSync(join(out, 'Blend.psd'), src);
 for (const name of ['Japan', 'Adobe']) {
-  const { bytes } = await convertPsdIcc(src, { destination: profile(name) });
+  const { bytes } = await convertPsdIcc(src, { destination: profile(name), compensateBlends: true });
   writeFileSync(join(out, name + '.psd'), bytes);
 }

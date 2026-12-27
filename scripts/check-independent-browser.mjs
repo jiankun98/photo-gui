@@ -10,7 +10,7 @@ import { resolveChromium } from '../packages/agent/dist/cli/node-rasterizer.js';
 import { startStaticServer } from '../packages/core/dist/renderer/server.js';
 import { files } from './independent-layout.mjs';
 
-const [type, refs, icc, fonts = 'C:/Windows/Fonts'] = process.argv.slice(2);
+const [type, refs, icc, fonts = 'C:/Windows/Fonts', blend] = process.argv.slice(2);
 const web = createRequire(new URL('../packages/web/package.json', import.meta.url));
 const { build } = await import(pathToFileURL(web.resolve('vite')).href);
 const { chromium } = createRequire(new URL('../packages/core/package.json', import.meta.url))('playwright-core');
@@ -23,10 +23,10 @@ writeFileSync(join(root, 'main.js'), `
   import wasmUrl from '${base}/packages/formats/psd/node_modules/lcms-wasm/dist/lcms.wasm?url';
   const read = async name => new Uint8Array(await Array.from(document.querySelector('input').files)
     .find(f => f.name === name).arrayBuffer());
-  window.make = async (name, spec) => {
+  window.make = async (name, spec, blends) => {
     const bytes = spec ? await generate(name, spec, read) :
-      (await convertPsdIcc(await read('Atlas.psd'), { destination: await read('destination.icc'),
-        refineInks: true, compensateTextEdges: true, wasmUrl })).bytes;
+      (await convertPsdIcc(await read(blends ? 'Blend.psd' : 'Atlas.psd'), { destination: await read('destination.icc'),
+        ...(blends ? { compensateBlends: true } : { refineInks: true, compensateTextEdges: true }), wasmUrl })).bytes;
     return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)));
   };`);
 await build({ root, configFile: false, logLevel: 'error', build: { target: 'esnext' } });
@@ -40,7 +40,7 @@ try {
   await page.goto(server.url);
   const input = page.locator('input');
   const check = async (name, dir, spec) => {
-    const actual = await page.evaluate(([name, spec]) => window.make(name, spec), [name, spec]);
+    const actual = await page.evaluate(args => window.make(...args), [name, spec, dir === blend]);
     const expected = await crypto.subtle.digest('SHA-256', readFileSync(join(dir, name + '.psd')));
     assert.deepEqual(actual, Array.from(new Uint8Array(expected)), name);
     console.log(name, 'identical to Node', browser.version());
@@ -54,6 +54,15 @@ try {
   await input.setInputFiles([{ name: 'Atlas.psd', mimeType: 'application/octet-stream', buffer: readFileSync(join(refs, 'Atlas.psd')) },
     { name: 'destination.icc', mimeType: 'application/octet-stream', buffer: Buffer.from(destination) }]);
   await check('Japan', icc);
+  if (blend) for (const name of ['Japan', 'Adobe']) {
+    const profile = readPsd(readFileSync(join(refs, name + '.psd')), { skipThumbnail: true,
+      skipLayerImageData: true, skipCompositeImageData: true }).imageResources.iccProfile;
+    await input.setInputFiles([
+      { name: 'Blend.psd', mimeType: 'application/octet-stream', buffer: readFileSync(join(blend, 'Blend.psd')) },
+      { name: 'destination.icc', mimeType: 'application/octet-stream', buffer: Buffer.from(profile) }
+    ]);
+    await check(name, blend);
+  }
 } finally {
   await browser?.close();
   await server.close();

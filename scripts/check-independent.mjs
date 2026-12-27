@@ -44,9 +44,9 @@ for (const name of ['Atlas', 'Path', 'Bilingual']) {
   }
   for (const stage of ['before', 'edited', 'reopen']) {
     const result = compare(ref + '.' + stage + '.png', current + '.' + stage + '.png');
-    if (stage === 'before') assert.ok(result.mae < (name === 'Bilingual' ? 3 : 1.5));
-    else if (name === 'Path') assert.equal(result.changed, 0);
-    else assert.ok(result.mae < (name === 'Bilingual' ? 1.5 : 0.05));
+    if (stage === 'before') assert.ok(result.mae < (name === 'Path' ? 0.35 : 0.6));
+    else if (name !== 'Atlas') assert.equal(result.changed, 0);
+    else assert.ok(result.mae < 0.05);
     report.type.push(result);
   }
   assert.equal(compare(current + '.edited.png', current + '.reopen.png').changed, 0);
@@ -105,6 +105,8 @@ for (const name of ['Japan', 'Adobe']) {
   }
   regions.transparent = compare(row.a, row.b, p => p % original.w < 3);
   regions.partial = compare(row.a, row.b, p => p % original.w >= 3 && p % original.w < 765);
+  assert.ok(row.mae < (name === 'Japan' ? 2 : 0.35), name + ' blended MAE');
+  assert.ok(row.max <= (name === 'Japan' ? 21 : 5), name + ' blended peak');
   report.blend.push({ name, ...row, regions });
 }
 writeFileSync(join(root, 'metrics.json'), JSON.stringify(report, null, 2));

@@ -1,7 +1,7 @@
 import { readPsd, writePsdUint8Array, type Color, type Layer } from 'ag-psd';
 import { ensureReaderHooks } from './importer.js';
 import { openIcc, type IccEngine, type IccOptions } from './icc-engine.js';
-import { ditherPixels, inkRounding, textEdges } from './icc-appearance.js';
+import { ditherPixels, inkRounding, layerAppearance } from './icc-appearance.js';
 import { encoded, merged, samples, setMerged } from './icc-channels.js';
 
 function ink(engine: IccEngine, values: number[]) {
@@ -59,11 +59,12 @@ export async function transformPsd(input: Uint8Array, options: IccOptions) {
     if (options.refineInks && (options.dither || from !== 3 || to !== 4 || doc.bitsPerChannel !== 8))
       throw Error('Ink refinement requires RGB8 to CMYK8 without dithering');
     const preview = options.dither ? ditherPixels(engine, composite, doc.width) : engine.convert(composite);
-    if (options.compensateTextEdges && (options.flatten || from !== 3 || doc.bitsPerChannel !== 8))
+    const compensate = options.compensateBlends || options.compensateTextEdges;
+    if (compensate && (options.flatten || from !== 3 || doc.bitsPerChannel !== 8))
       throw Error('Edge correction requires a layered RGB8 source');
     const refine = options.refineInks ? inkRounding(engine) : undefined;
     refine?.(composite, preview);
-    const edges = options.compensateTextEdges ? textEdges(engine, doc.width, doc.height) : undefined;
+    const edges = compensate ? layerAppearance(engine, doc.width, doc.height, !!options.compensateBlends) : undefined;
     const psb = input[5] === 2;
     let textLayers = 0, convertedLayers = 0;
     function convert(layer: Layer) {

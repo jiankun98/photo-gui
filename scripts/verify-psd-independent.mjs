@@ -68,6 +68,30 @@ assert.equal(proof.children[0].name, 'Proof');
 assert.deepEqual([...new Set(proof.imageData.data)].sort((a,b) => a-b), [64, 65, 255]);
 await assert.rejects(convertPsdIcc(fixture(), { destination }), /embedded source/);
 await assert.rejects(convertPsdIcc(input, { destination: source.subarray(0, 100) }), /invalid ICC/);
+// With gamma 2 -> 1, blending then converting is different from converting
+// the foreground and background separately. Check the actual stored layers.
+const blend = (blendMode, backdrop = true) => writePsdUint8Array({
+  width: 4, height: 4, imageData, imageResources: { iccProfile: source },
+  children: [...(backdrop ? [{ name: 'Paper', imageData }] : []),
+    { name: 'Ink', blendMode, opacity: 192 / 255, imageData: {
+      ...imageData, data: imageData.data.map((_, i) => i % 4 === 3 ? 170 : 224) } }]
+});
+const mix = (mode, bg, fg) => mode === 'normal' ? fg :
+  mode === 'screen' ? bg + fg * (1 - bg / 255) : bg * fg / 255;
+const opts = { destination, compensateBlends: true, blackPoint: false };
+for (const mode of ['normal', 'multiply', 'screen']) {
+  const [paper, ink] = read((await convertPsdIcc(blend(mode), opts)).bytes).children;
+  assert.equal(ink.blendMode, mode);
+  assert.equal(ink.imageData.data[3], 170);
+  assert.equal(ink.opacity, 192 / 255);
+  const a = ink.opacity * 170 / 255, bg = paper.imageData.data[0];
+  const expected = Math.round(128 * (1 - a) + a * mix(mode, 128, 224)) ** 2 / 255;
+  const rendered = bg * (1 - a) + a * mix(mode, bg, ink.imageData.data[0]);
+  assert.ok(Math.abs(rendered - expected) < 1.5, mode);
+}
+await assert.rejects(convertPsdIcc(blend('overlay'), opts), /Unsupported blend/);
+await assert.rejects(convertPsdIcc(blend('screen', false), opts), /opaque backdrop/);
+await assert.rejects(convertPsdIcc(input, { ...opts, flatten: true }), /layered RGB8/);
 const wrong = Buffer.from(source);
 wrong.write('CMYK', 16);
 await assert.rejects(convertPsdIcc(fixture(wrong), { destination }), /mode mismatch/);
