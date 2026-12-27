@@ -4,7 +4,7 @@ import { readFile, readdir } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { writePsdUint8Array } from 'ag-psd';
+import { writePsdUint8Array, readPsd } from 'ag-psd';
 import { resolveChromium } from '../packages/agent/dist/cli/node-rasterizer.js';
 import { startStaticServer } from '../packages/core/dist/renderer/server.js';
 import { convertDesign } from '../packages/formats/convert/dist/index.js';
@@ -68,6 +68,16 @@ try {
     const [file] = await Promise.all([page.waitForEvent('download'), button(name).click()]);
     return readFile(await file.path());
   }
+  await button('PSD 工具').click();
+  const panel = page.getByRole('dialog');
+  await panel.locator('[name=text]').fill('PSD PSD PSD');
+  await panel.locator('[name=font]').setInputFiles(fileURLToPath(new URL('../tests/fixtures/RenderTest.ttf', import.meta.url)));
+  const textFile = readPsd(await download('生成并下载'), {
+    skipCompositeImageData: true, skipLayerImageData: true, skipThumbnail: true
+  });
+  assert.equal(textFile.children.at(-1).text.text, 'PSD PSD PSD');
+  assert.ok(textFile.engineData);
+  await button('关闭').click();
   await open('input.psd', psd);
   assert.deepEqual(formats(), ['psd']);
   assert.ok(!has('/snapdom/'));

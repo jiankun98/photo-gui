@@ -6,7 +6,7 @@ type Edge = [number, number, number, number];
 
 // Flatten Bézier outlines in document pixels. A non-zero winding scanline
 // rasterizer keeps the preview independent of installed fonts and DOM APIs.
-export function outlinePreview() {
+export function outlinePreview(scale = 4) {
   const shapes: { edges: Edge[]; color: Color }[] = [];
   let xMin = Infinity, yMin = Infinity, xMax = -Infinity, yMax = -Infinity, count = 0;
   function glyph(font: Font, id: number, color: Color, map: (x: number, y: number) => Point) {
@@ -45,7 +45,9 @@ export function outlinePreview() {
     const width = right - left, height = bottom - top;
     if (width * height > 16000000 || width > 30000 || height > 30000) throw Error('Text preview too large');
     const data = new Uint8ClampedArray(width * height * 4);
-    const scale = 4;
+    // Integrate fractional coverage before quantizing. Keep a single sparse
+    // scanline per glyph so overlapping styles composite in paint order.
+    const coverage = new Float32Array(width);
     let work = 0;
     for (const { edges, color } of shapes) {
       const rows = new Map<number, [number, number][]>();
@@ -53,29 +55,49 @@ export function outlinePreview() {
         const start = Math.ceil((Math.min(y0, y1) - top) * scale - 0.5);
         const end = Math.ceil((Math.max(y0, y1) - top) * scale - 0.5);
         work += end - start;
-        if (work > 16000000) throw Error('Text rasterization limit exceeded');
+        if (work > 4000000 * scale) throw Error('Text rasterization limit exceeded');
         for (let y = start; y < end; y++) {
           const xs = rows.get(y) ?? [];
           xs.push([x0 - left + (x1 - x0) * (top + (y + 0.5) / scale - y0) / (y1 - y0), y1 > y0 ? 1 : -1]);
           rows.set(y, xs);
         }
       }
-      for (const [row, xs] of rows) {
+      let line = -1, lo = width, hi = -1;
+      function flush() {
+        for (let x = lo; x <= hi; x++) {
+          const p = (line * width + x) * 4;
+          const alpha = Math.min(1, coverage[x]);
+          coverage[x] = 0;
+          if (!alpha) continue;
+          const behind = (1 - alpha) * data[p + 3] / 255;
+          const sum = alpha + behind;
+          data[p] = (color.r * alpha + data[p] * behind) / sum;
+          data[p + 1] = (color.g * alpha + data[p + 1] * behind) / sum;
+          data[p + 2] = (color.b * alpha + data[p + 2] * behind) / sum;
+          data[p + 3] = sum * 255;
+        }
+        lo = width;
+        hi = -1;
+      }
+      for (const row of [...rows.keys()].sort((a, b) => a - b)) {
+        const y = Math.floor(row / scale);
+        if (line !== y) { flush(); line = y; }
+        const xs = rows.get(row)!;
         xs.sort((a, b) => a[0] - b[0]);
         let winding = 0, from = 0;
         for (const [to, sign] of xs) {
           if (winding) {
             for (let x = Math.max(0, Math.floor(from)); x < Math.min(width, to); x++) {
-              const p = (Math.floor(row / scale) * width + x) * 4;
-              const a = (Math.min(to, x + 1) - Math.max(from, x)) * 255 / scale;
-              if (a <= 0) continue;
-              data[p] = color.r; data[p+1] = color.g; data[p+2] = color.b; data[p+3] += a;
+              lo = Math.min(lo, x);
+              hi = Math.max(hi, x);
+              coverage[x] += (Math.min(to, x + 1) - Math.max(from, x)) / scale;
             }
           }
           winding += sign;
           from = to;
         }
       }
+      flush();
     }
     return { left, top, right, bottom, imageData: { width, height, data } };
   }

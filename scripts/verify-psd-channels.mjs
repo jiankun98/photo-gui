@@ -138,6 +138,33 @@ for (const bits of [16, 32]) {
   save('Turn-source', rotated);
   save('Turn-expected', target);
   save('Turn-edited', turnEdit.bytes);
+  // Trapezoid whose top edge is half the width of the bottom edge.
+  // Invert each scanline analytically, independently of the projective solver.
+  function trapezoid(pixels) {
+    const data = new Type(count * 4);
+    for (let i = 0; i < count; i++) {
+      const y = (Math.floor(i / width) + 0.5) / height;
+      const u = ((i % width + 0.5) / width - (1 - y) / 4) * 2 / (1 + y);
+      if (u < 0 || u >= 1) continue;
+      const x0 = Math.max(0, Math.min(width - 1, u * width - 0.5));
+      const y0 = Math.max(0, Math.min(height - 1, 2 * y / (1 + y) * height - 0.5));
+      const lerp = (p, delta, v) => pixels.data[p] * (1 - v) + (v ? pixels.data[p + delta] * v : 0);
+      data.set([Math.round(lerp(Math.floor(x0) * 4, 4, x0 % 1)),
+        Math.round(lerp(Math.floor(y0) * width * 4 + 1, 4 * width, y0 % 1)), pixels.data[2], peak], 4 * i);
+    }
+    const doc = read(smart(pixels));
+    const l = doc.children[1];
+    delete l.rawData;
+    l.imageData = { width, height, data };
+    l.placedLayer.nonAffineTransform = [width / 4, 0, width * 0.75, 0, width, height, 0, height];
+    return writePsdUint8Array(doc);
+  }
+  const project = trapezoid(raster), warped = trapezoid(rgb);
+  const projectEdit = await editPsdChannels(project, { edits: operations });
+  equal(getLayerImageData(read(projectEdit.bytes).children[1]).data, getLayerImageData(read(warped).children[1]).data, 1);
+  save('Project-source', project);
+  save('Project-expected', warped);
+  save('Project-edited', projectEdit.bytes);
   const shared = read(original);
   const twin = shared.children[1];
   shared.children.push({ ...twin, id: 9, name: 'Mirror', placedLayer: { ...twin.placedLayer,
@@ -145,16 +172,17 @@ for (const bits of [16, 32]) {
   const sharedEdit = read((await editPsdChannels(writePsdUint8Array(shared), { edits: operations })).bytes);
   equal(getLayerImageData(sharedEdit.children[1]).data, rgb.data, 1);
   equal(getLayerImageData(sharedEdit.children[2]).data, raster.data, 1);
-  shared.children[2].placedLayer.transform[4] += 1;
+  shared.children[2].placedLayer.transform[4] = width;
   await assert.rejects(editPsdChannels(writePsdUint8Array(shared), { edits: operations }), /rectangular|perspective/);
 
   // Compare the stored preview against a known Gaussian step, and the
   // editable layer against a separately created Photoshop control.
   const paper = make(() => [0, 0, 0, 1]), white = make(() => [1, 1, 1, 1]);
-  const soft = reverse => writePsdUint8Array({ width, height, bitsPerChannel: bits, imageData: paper, children: [
+  const soft = (reverse, wide = false) => writePsdUint8Array({ width, height, bitsPerChannel: bits, imageData: paper, children: [
     { id: 4, name: 'Paper', imageData: paper },
     { id: 7, name: 'Feather', imageData: white, blendMode: 'difference',
-      mask: { defaultColor: 0, userMaskFeather: 8, imageData: make(x => {
+      effects: wide ? { solidFill: [{ enabled: true, blendMode: 'normal', opacity: 1, color: { r: 220, g: 65, b: 23 } }] } : undefined,
+      mask: { defaultColor: 0, userMaskFeather: wide ? 150 : 8, imageData: make(x => {
         const value = Number((x < 0.5) === reverse);
         return [value, value, value, 1];
       }) } }
@@ -171,6 +199,16 @@ for (const bits of [16, 32]) {
   save('Feather-edited', blurred.bytes);
   save('Feather-preview', writePsdUint8Array({ width, height, bitsPerChannel: bits, imageData: preview,
     children: [{ name: 'Merged', imageData: preview }] }));
+  const wide = soft(true, true);
+  const wideEdit = await editPsdChannels(wide, { edits: [edits[1]] });
+  const smooth = readPsd(wideEdit.bytes, { useImageData: true, skipLayerImageData: true }).imageData;
+  assert.ok(smooth.data[4 * center] > smooth.data[4 * center + 1] * 3);
+  assert.ok(Math.abs(smooth.data[4 * center] / peak - 0.43) < 0.02);
+  save('Wide-source', wide);
+  save('Wide-expected', soft(false, true));
+  save('Wide-edited', wideEdit.bytes);
+  save('Wide-preview', writePsdUint8Array({ width, height, bitsPerChannel: bits, imageData: smooth,
+    children: [{ name: 'Preview', imageData: smooth }] }));
   const external = smart(raster, true);
   const linked = await editPsdChannels(external, { edits: [edits[0]], availableLinks: new Set() });
   assert.match(linked.warnings.join(' '), /Missing external link/);

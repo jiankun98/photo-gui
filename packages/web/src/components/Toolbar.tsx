@@ -1,9 +1,12 @@
-import { useRef } from 'react';
+import { lazy, Suspense, useRef, useState } from 'react';
 import type { ChangeEvent } from 'react';
 
 export type ViewMode = 'preview' | 'breakdown';
 
+const PsdTools = lazy(() => import('./PsdTools'));
+
 interface ToolbarProps {
+  originalPsd?: File;
   fileName: string | null;
   hasPackage: boolean;
   viewMode: ViewMode;
@@ -31,6 +34,7 @@ interface ToolbarProps {
 }
 
 export function Toolbar(props: ToolbarProps) {
+  const [tools, setTools] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
 
   const handleChange = (event: ChangeEvent<HTMLInputElement>) => {
@@ -50,6 +54,10 @@ export function Toolbar(props: ToolbarProps) {
         <button type="button" className="btn primary" onClick={() => inputRef.current?.click()}>
           打开设计文件
         </button>
+        <button type="button" className="btn" onClick={() => setTools(true)}>PSD 工具</button>
+        {tools && <Suspense fallback={<span role="status">加载中…</span>}>
+          <PsdTools original={props.originalPsd} dirty={props.dirty} close={() => setTools(false)} />
+        </Suspense>}
         <input
           ref={inputRef}
           type="file"

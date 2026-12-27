@@ -1,0 +1,26 @@
+.psd-tools {
+  width: min(510px, 94vw);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 22px;
+  box-shadow: 0 12px 50px #231b142b;
+  white-space: normal;
+}
+.psd-tools::backdrop { background: #201e1b66; }
+.psd-tools header, .psd-tools nav, .psd-tools fieldset > div { display: flex; gap: 10px; align-items: center; }
+.psd-tools header { justify-content: space-between; font-size: 16px; }
+.psd-tools nav { margin: 18px 0; border-bottom: 1px solid var(--border); flex-wrap: wrap; }
+.psd-tools nav button { background: none; border: none; padding: 9px 3px; cursor: pointer; font: inherit; color: var(--text-muted); }
+.psd-tools nav [aria-pressed=true] { color: var(--accent); box-shadow: inset 0 -2px var(--accent); font-weight: 600; }
+.psd-tools fieldset, .psd-tools label { display: grid; min-width: 0; padding: 0; margin: 0; border: none; gap: 14px; }
+.psd-tools label { gap: 6px; flex: 1; }
+.psd-tools input, .psd-tools select, .psd-tools textarea {
+  border: 1px solid var(--border-strong); border-radius: 5px; font: inherit;
+  background: var(--panel-alt); padding: 7px; width: 100%; min-width: 0; min-height: 35px;
+}
+.psd-tools textarea { min-height: 76px; resize: vertical; }
+.psd-tools small, .psd-tools p { font-size: 12px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text-muted); }
+.psd-tools [role=alert] { color: var(--error); }
+.psd-tools [role=status] { color: var(--ok); }
+.psd-tools .primary { height: 36px; }

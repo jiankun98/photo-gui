@@ -53,6 +53,29 @@ function encode(data: Plane['data'], invert: boolean, width: number) {
   return zlibSync(bytes);
 }
 
+/** List actual editable planes, including those on nested layers, without decoding pixels. */
+export function listPsdChannels(input: Uint8Array) {
+  ensureReaderHooks();
+  const doc = readPsd(input, { useRawData: true, skipThumbnail: true, skipCompositeImageData: true,
+    skipLinkedFilesData: true, totalMemoryLimit: 512 * 1024 * 1024 });
+  type Name = Extract<ChannelEdit, { channel: string }>['channel'];
+  const names: Name[] = doc.colorMode === 4 ? ['cyan', 'magenta', 'yellow', 'black'] : ['red', 'green', 'blue'];
+  const result: { layerId: number; path: string; channel: Name }[] = [];
+  function visit(layer: Layer, parent: string) {
+    const path = parent + (layer.name || '#' + layer.id);
+    if (layer.id && layer.rawData) for (const { id, data } of layer.rawData.channels) {
+      const channel = id === -2 ? 'mask' : id === -1 ? 'alpha' : names[id];
+      if (!channel || !data?.length || (channel === 'mask'
+        ? !layer.mask || layer.realMask || layer.mask.fromVectorData
+        : layer.text || layer.placedLayer || layer.children || layer.vectorFill || layer.adjustment)) continue;
+      result.push({ layerId: layer.id, path, channel });
+    }
+    layer.children?.forEach(l => visit(l, path + ' / '));
+  }
+  if (doc.colorMode === 3 || doc.colorMode === 4) doc.children?.forEach(l => visit(l, ''));
+  return result;
+}
+
 function patch(layer: Layer, op: Extract<ChannelEdit, { channel: string }>) {
   const raw = layer.rawData;
   const mask = op.channel === 'mask';
@@ -103,7 +126,7 @@ function composite(doc: Psd) {
     const raw = layer.rawData;
     if (layer.children) return { ...layer, children: layer.children.map(l => project(l, black)) };
     if (!raw) return layer;
-    return { ...layer, rawData: { ...raw, colorMode: 3, channels: raw.channels
+    return { ...layer, effects: undefined, rawData: { ...raw, colorMode: 3, channels: raw.channels
       .filter(c => c.id < 0 || (black ? c.id === 3 : c.id < 3)).map(c => c.id === 3 ? { ...c, id: 0 } : c) } };
   }
   const cmy = render(children.map(l => project(l, false))).data;
@@ -118,27 +141,31 @@ function composite(doc: Psd) {
   return { inks };
 }
 
-// Sample pixel centers in the original object. Restrict the cache to complete
-// rectangular instances so a channel edit cannot silently crop new content.
+// Sample pixel centers in the original object. In the basis of the two
+// edges at corner 0, a convex quadrilateral has corners (0,0), (1,0),
+// (A,B), (0,1). Invert the projective map from the unit square.
 function transformCache(layer: Layer, image: PixelData): PixelData {
   const placed = layer.placedLayer!;
-  const t = placed.transform, other = placed.nonAffineTransform;
+  const t = placed.nonAffineTransform ?? placed.transform;
   const { left = 0, top = 0 } = layer;
   const width = layer.right! - left, height = layer.bottom! - top;
   pixels(width, height);
   if (t.length !== 8 || !t.every(Number.isFinite) ||
-      (other && (other.length !== 8 || other.some((v, i) => v !== t[i]))) ||
       (placed.width !== undefined && placed.width !== image.width) ||
       (placed.height !== undefined && placed.height !== image.height))
     throw Error('Unsupported smart object dimensions or perspective');
   const [x, y, x1, y1, x2, y2, x3, y3] = t;
   const ux = x1 - x, uy = y1 - y, vx = x3 - x, vy = y3 - y;
-  if (x2 !== x + ux + vx || y2 !== y + uy + vy ||
-      !((!ux && !vy && uy && vx) || (!uy && !vx && ux && vy)) ||
-      Math.min(x, x1, x2, x3) !== left || Math.min(y, y1, y2, y3) !== top ||
-      Math.abs(ux || vx) !== width || Math.abs(uy || vy) !== height)
-    throw Error('Expected complete, rectangular smart object bounds and a right-angle transform');
-  if (ux === image.width && vy === image.height) return image;
+  const det = ux * vy - uy * vx;
+  const a2 = ((x2 - x) * vy - (y2 - y) * vx) / det;
+  const b2 = ((y2 - y) * ux - (x2 - x) * uy) / det;
+  if (Math.abs(det) < 1e-8 || !(a2 > 0 && b2 > 0 && a2 + b2 > 1) ||
+      Math.floor(Math.min(x, x1, x2, x3)) !== left || Math.floor(Math.min(y, y1, y2, y3)) !== top ||
+      Math.ceil(Math.max(x, x1, x2, x3)) !== layer.right || Math.ceil(Math.max(y, y1, y2, y3)) !== layer.bottom)
+    throw Error('Expected complete rectangular cache bounds around a convex perspective transform');
+  const rect = (!ux && !vy || !uy && !vx) && a2 === 1 && b2 === 1;
+  if (rect && ux === image.width && vy === image.height && x === left && y === top) return image;
+  const fu = (a2 + b2 - 1) / a2, fv = (a2 + b2 - 1) / b2;
   const src = image.data, count = width * height * 4;
   const data = src instanceof Float32Array ? new Float32Array(count) :
     src instanceof Uint16Array ? new Uint16Array(count) : new Uint8ClampedArray(count);
@@ -146,8 +173,20 @@ function transformCache(layer: Layer, image: PixelData): PixelData {
   const u = ux || uy, v = vx || vy;
   for (let j = 0; j < height; j++) for (let i = 0; i < width; i++) {
     const dx = left + i + 0.5 - x, dy = top + j + 0.5 - y;
-    const a = Math.max(0, Math.min(image.width - 1, (ux ? dx : dy) * image.width / u - 0.5));
-    const b = Math.max(0, Math.min(image.height - 1, (vx ? dx : dy) * image.height / v - 0.5));
+    let sx: number, sy: number;
+    if (rect) {
+      sx = (ux ? dx : dy) * image.width / u;
+      sy = (vx ? dx : dy) * image.height / v;
+    } else {
+      const du = (dx * vy - dy * vx) / det, dv = (dy * ux - dx * uy) / det;
+      const w = 1 + (fu - 1) * du + (fv - 1) * dv;
+      if (w <= 0) continue;
+      sx = du * fu / w * image.width;
+      sy = dv * fv / w * image.height;
+    }
+    if (sx < 0 || sy < 0 || sx >= image.width || sy >= image.height) continue;
+    const a = Math.max(0, Math.min(image.width - 1, sx - 0.5));
+    const b = Math.max(0, Math.min(image.height - 1, sy - 0.5));
     const ix = Math.floor(a), iy = Math.floor(b), fx = a - ix, fy = b - iy;
     const p = (j * width + i) * 4, q = (iy * image.width + ix) * 4;
     if (!fx && !fy) {

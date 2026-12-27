@@ -44,9 +44,8 @@ for (const name of ['Atlas', 'Path', 'Bilingual']) {
   }
   for (const stage of ['before', 'edited', 'reopen']) {
     const result = compare(ref + '.' + stage + '.png', current + '.' + stage + '.png');
-    if (stage === 'before') assert.ok(result.mae < (name === 'Path' ? 0.35 : 0.6));
-    else if (name !== 'Atlas') assert.equal(result.changed, 0);
-    else assert.ok(result.mae < 0.05);
+    if (stage === 'before') assert.ok(result.mae < (name === 'Path' ? 0.16 : 0.6));
+    else assert.equal(result.changed, 0, name + ' ' + stage);
     report.type.push(result);
   }
   assert.equal(compare(current + '.edited.png', current + '.reopen.png').changed, 0);

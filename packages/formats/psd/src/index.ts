@@ -23,3 +23,7 @@ export async function editPsdChannels(input: Uint8Array, options: import('./chan
 export async function preflightPsdFonts(input: Uint8Array, fonts: readonly Uint8Array[]) {
   return (await import('./font-preflight.js')).preflightPsdFonts(input, fonts);
 }
+export async function listPsdChannels(input: Uint8Array) {
+  return (await import('./channel-edit.js')).listPsdChannels(input);
+}
+export { streamFlatPsb, type PsbSource } from './flat-psb.js';

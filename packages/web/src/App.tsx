@@ -400,6 +400,7 @@ export function App({ load, openFile }: { load: LoadResult | DesignLoadResult; o
   return (
     <>
       <Toolbar
+        originalPsd={'originalPsd' in load ? load.originalPsd : undefined}
         fileName={load.fileName}
         hasPackage={Boolean(contents)}
         viewMode={viewMode}

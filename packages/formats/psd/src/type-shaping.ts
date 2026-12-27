@@ -12,20 +12,28 @@ const bidi = createBidi();
 
 // A named variable instance can have its own PostScript name. Photoshop
 // matches that name together with the axis coordinates in Txt2.
-export function instanceName(face: hb.Face, design: number[]) {
-  if (!design.length) return;
-  const bytes = face.referenceTable('fvar');
+export function* namedInstances(face: hb.Face) {
+  // A name lookup may grow the WASM heap and detach the original view.
+  const bytes = face.referenceTable('fvar')?.slice();
   if (!bytes || bytes.length < 16) return;
   const table = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const axes = table.getUint16(8), stride = table.getUint16(14);
-  if (axes !== design.length || stride !== 6 + axes * 4) return;
+  if (!axes || stride !== 6 + axes * 4) return;
   const start = table.getUint16(4) + axes * table.getUint16(10);
   const end = start + stride * table.getUint16(12);
   if (end > bytes.length) throw Error('Truncated named font instances');
   for (let p = start; p < end; p += stride) {
-    if (!design.every((v, i) => table.getInt32(p + 4 + i * 4) === v)) continue;
     const id = table.getUint16(p + stride - 2);
-    if (id !== 0xffff) return face.getName(id, 'en') || undefined;
+    const name = id === 0xffff ? undefined : face.getName(id, 'en');
+    if (name) yield { name, design: Array.from({ length: axes }, (_, i) => table.getInt32(p + 4 + i * 4)) };
+  }
+}
+
+export function instanceName(face: hb.Face, design: number[]) {
+  if (!design.length) return;
+  for (const instance of namedInstances(face)) {
+    if (design.length === instance.design.length && design.every((v, i) => instance.design[i] === v))
+      return instance.name;
   }
 }
 
@@ -139,13 +147,20 @@ function wrap(value: string, base: number, styles: Run[], measure: number): numb
   return ends;
 }
 
+// Photoshop positions rotated outlines near integer pixel origins. Ease the
+// transition across the middle fifth of each pixel to avoid whole-pixel
+// jumps when the sampled path crosses a rounding boundary.
+function curveOrigin(v: number) {
+  const base = Math.floor(v);
+  return base + Math.max(0, Math.min(1, 5 * (v - base - 0.4)));
+}
+
 export function composeShaped(text: LayerTextData, fragments: Fragment[], index: number, layout: UddTextLayout) {
   const { path, width, height, vertical, along, length } = geometry(layout, text);
 
   const ratio = (fragments[0].style.leading ?? fragments[0].style.fontSize! * 1.2) / fragments[0].style.fontSize!;
   const curve = layout.type === 'curve', box = layout.type === 'paragraph';
-  // Keep sharp for CJK point text to avoid a Photoshop compatibility warning.
-  text.antiAlias = !box && fragments.some(f => f.style.font?.script === 3) ? 'sharp' : 'crisp';
+  text.antiAlias = vertical && fragments.some(f => f.style.font?.script === 3) ? 'sharp' : 'crisp';
   text.paragraphStyle = { ...text.paragraphStyle, everyLineComposer: false, autoLeading: ratio, leadingType: 1 };
 
   const runs = fragments.map(f => {
@@ -161,7 +176,7 @@ export function composeShaped(text: LayerTextData, fragments: Fragment[], index:
   if (styles.length !== content.length || content.length > 32768) throw Error('Invalid text run length');
   const align = ['left', 'right', 'center'].indexOf(text.paragraphStyle?.justification ?? 'left');
   if (align < 0) throw Error('Unsupported shaped alignment');
-  const preview = outlinePreview();
+  const preview = outlinePreview(runs.every(r => r.size < 24) ? 12 : 4);
   const lines: Dictionary[] = [], glyphLines: number[][] = [], counts: Dictionary[] = [], paragraphs: Dictionary[] = [];
   let offset = 0, y = 0, previousAscent = 0, left = 0, right = width, top = 0, bottom = height;
   for (const paragraph of text.text.split('\n')) {
@@ -178,7 +193,16 @@ export function composeShaped(text: LayerTextData, fragments: Fragment[], index:
       // Photoshop shapes the implicit paragraph terminator as a space. Include
       // its kerning pair in the last LTR advance, especially for warp bounds.
       const joinMarker = terminal && !vertical && !/[\p{Script=Arabic}\p{Script=Hebrew}]/u.test(line);
-      const chunks = pieces(line + (joinMarker ? ' ' : ''), offset + start, styles, vertical);
+      const shaped = pieces(line + (joinMarker ? ' ' : ''), offset + start, styles, vertical);
+      // Shape each script separately, then pack adjacent LTR glyphs with the
+      // same character style into a single Photoshop rendering group.
+      const chunks: Piece[] = [];
+      for (const part of shaped) {
+        const prev = chunks.at(-1);
+        if (prev && !vertical && !curve && !prev.level && !part.level && prev.run === part.run)
+          prev.glyphs.push(...part.glyphs);
+        else chunks.push(part);
+      }
       const tail = styles[offset + end];
       if (terminal && !joinMarker) {
         const blank = shape(' ', offset + end, tail, 0, vertical);
@@ -225,6 +249,8 @@ export function composeShaped(text: LayerTextData, fragments: Fragment[], index:
           }
           advance.push(local);
           if (g.cluster !== offset + end) {
+            const drawX = curve ? curveOrigin(tx + baseX) : tx + baseX;
+            const drawY = curve ? curveOrigin(ty + baseY) : Math.round(ty + baseY);
             preview.glyph(run.shaped.font, g.id, run.color, (u, v) => {
               const a = u * scale + g.dx, b = -v * scale + g.dy;
               if (vertical) return [tx + a, ty + distance + b - (run.face.ascent - 0.76) * run.size];
@@ -238,8 +264,7 @@ export function composeShaped(text: LayerTextData, fragments: Fragment[], index:
                   ty + center + radius * Math.cos(bend / 2) - (radius - b + center) * Math.cos(angle)];
               }
               // Snap the preview baseline only. Keep subpixel coordinates in Txt2.
-              if (!curve) return [tx + baseX + a, Math.round(ty + baseY) + b];
-              return [tx + baseX + a * loc.cos - b * loc.sin, ty + baseY + b * loc.cos + a * loc.sin];
+              return [drawX + a * loc.cos - b * loc.sin, drawY + b * loc.cos + a * loc.sin];
             });
           }
           pen += g.advance;

@@ -114,7 +114,7 @@ if (!result.ok) throw new Error(JSON.stringify(result.errors));
 
 - 使用 72 ppi、RGB8 画布。框原点为段落左上角或点文字基线锚点。支持 `point`、`paragraph`、`vertical`、`arc` 和 `curve`。弧形使用 `bend` 百分比，曲线使用相对框原点的三次贝塞尔控制点，见[路径样稿](../../../scripts/fixtures/path.layout.json)。竖排、弧形、曲线限单行。
 - HarfBuzz 与 bidi-js 处理塑形与双向顺序。字体轮廓生成图层预览，TySh 和 Txt2 记录可编辑文字。区域文字按字形宽度折行，包含常用中文标点的比例宽度及避头处理。提供 `fontVariationSettings` 时按字体轴范围校验。
-- 缺字、字号区间切开字素、溢出段落高度、超出路径长度、仿射或旋转变换等不支持情形返回 `PSD_TEXT_COMPOSITION`。不要同时指定原生保留或外部合成图。字体须在 Photoshop 端匹配。独立预览将水平基线吸附到像素网格，Txt2 保留小数坐标。弧形按内侧弦长计算半径。段落用 `crisp`，中文点文字及竖排保留 `sharp` 以避免本机 Photoshop 告警。字体栅格化仍可能有局部差异。
+- 缺字、字号区间切开字素、溢出段落高度、超出路径长度、仿射或旋转变换等不支持情形返回 `PSD_TEXT_COMPOSITION`。不要同时指定原生保留或外部合成图。字体须在 Photoshop 端匹配。独立预览将水平基线吸附到像素网格，Txt2 保留小数坐标。弧形按内侧弦长计算半径。相同样式和方向的相邻左到右字形在分脚本塑形后合并写入。段落及中文点文字用 `crisp`，中文竖排保留 `sharp`。曲线预览将旋转原点对齐到像素，并在半像素附近平滑过渡。字体栅格化仍可能有局部差异。
 
 ### ICC 转换
 
@@ -251,12 +251,12 @@ const { bytes, warnings } = await editPsdChannels(input, {
 
 - 回调同步原地修改一维平面，按从左至右、从上到下存储。默认沿用容器类型。支持 RGB 的 `red/green/blue`、CMYK 的 `cyan/magenta/yellow/black`，及已有的 `alpha`、`mask`。蒙版宽高独立于图层。8/16 位分别为 Uint8Array、Uint16Array，数值增大代表墨量或覆盖率增加。RGB32 为 Float32Array，颜色可超过 1，蒙版与透明度须在 0–1 内。
 - 本路径保留原 ICC 配置与未改动通道的压缩载荷。切换容器时会转换 RLE 行长度表。分色编辑不经过 RGB。CMYK 要求最终合成图不透明。画布和单层均限制 1600 万像素，解码时还受内存限制。32 位 RGB 写入 ZIP 预测编码。额外专色、重复 ID、无效样本和未绑定通道会报错。
-- 合成预览考虑栅格蒙版、剪贴栈、组透明度和常见混合模式，包括强光、差值、排除。小范围羽化使用两遍高斯滤波，半径取羽化量的 2.5 倍向上取整。半径超过 512 或单遍采样超过 1.28 亿次时使用原始蒙版计算预览。羽化参数和原始蒙版始终保留。图层效果、调整层、矢量及羽化蒙版等会提示预览近似，交付前请检查 `warnings` 和 Photoshop 实机外观。
-- 嵌入对象使用 `{ layerId: 8, embedded: [{ layerId: 23, channel: 'red', edit }] }`。支持同位深 RGB PSD/PSB，最多三层嵌套。所有共享实例同时更新。支持完整矩形边界内的缩放、镜像、90° 整数倍旋转及组合。缩放按原生精度预乘透明度后双线性采样，与 Photoshop 重新采样可能有差异。裁切边界、任意角度、透视、变形、滤镜及外链写入会失败。只保留外链记录，不读取外部路径。可传 `availableLinks: new Set([...])`，按链接 GUID 识别缺失资源，未传时提示未核验。
+- 合成预览考虑栅格蒙版、剪贴栈、组透明度和常见混合模式，包括强光、差值、排除。小范围羽化使用两遍高斯滤波，半径取羽化量的 2.5 倍向上取整。半径超过 512 或单遍采样超过 1.28 亿次时，改用四轮滑动窗口近似高斯滤波。RGB8/16 支持以临时像素计算实色叠加预览。羽化参数和原始蒙版始终保留。图层效果、调整层、矢量及羽化蒙版等会提示预览近似，交付前请检查 `warnings` 和 Photoshop 实机外观。
+- 嵌入对象使用 `{ layerId: 8, embedded: [{ layerId: 23, channel: 'red', edit }] }`。支持同位深 RGB PSD/PSB，最多三层嵌套。所有共享实例同时更新。支持完整边界内的缩放、镜像、仿射旋转和凸四边形透视。使用逆投影和原生位深的预乘透明度双线性采样。边界按像素中心取样，强制在 Photoshop 重新插值后可能有差异。裁切边界、退化或非凸投影、网格变形、滤镜及外链写入会失败。只保留外链记录，不读取外部路径。可传 `availableLinks: new Set([...])`，按链接 GUID 识别缺失资源，未传时提示未核验。
 
 ### 字体交付与大文件复验
 
-`await preflightPsdFonts(input, fontBinaries)` 从有效 Txt2 排版中提取实际使用的字体、版本、设计轴和图层。第二个参数为待交付的字体文件字节数组。按 PostScript 名和可变字体命名实例比对，报告 `matched`、`missing`、`ambiguous`、`version-mismatch`、`unknown-version` 或 `axis-mismatch`。版本相同也可能有不同字形集，交付仍需匹配字体二进制。不会扫描系统或安装字体。
+`await preflightPsdFonts(input, fontBinaries)` 从有效 Txt2 排版中提取实际使用的字体、版本、设计轴和图层。第二个参数为待交付的字体文件字节数组。按 PostScript 名和可变字体命名实例比对，报告 `matched`、`missing`、`ambiguous`、`version-mismatch`、`unknown-version` 或 `axis-mismatch`。返回的 `inventory` 列出所有同名候选的 SHA-256、版本和命名实例坐标。即使静态版与可变版使用同一 PostScript 名，也会检查是否有字体轴冲突。版本相同也可能有不同字形集，交付仍需匹配字体二进制。不会扫描系统或安装字体。
 
 构建后可运行以下命令。前两条离线执行。第三条在 Windows Photoshop 环境中使用内嵌 Japan Color 2001 Coated 配置的 PSD。实机检查包含独立预期图、逐通道对照、打开和另存重开，覆盖超出普通 PSD 宽度限制的 32768 × 256 PSB。该大尺寸控制文件约 66 MB，未验证数 GB 的文件。峰值内存取自独立 Node 进程，包含样本生成及回读。
 
@@ -267,6 +267,29 @@ node scripts/verify-psd-portability.mjs
 ```
 
 打开输出目录中的 `comparison.html` 查看不同阶段及放大差异。`metrics.json` 保存通道结果和版本信息。字体缺失用例预期出现一次警告。版本变化用例只修改 PSD 内声明，未安装不同字体。Sketch 归档改字和[原生客户端验收](../sketch/README.md#第三方保存后验收)分开记录。
+
+### 流式编辑超大 PSB
+
+`streamFlatPsb(source, channel, edit)` 接受 `{ size, read(offset, length) }`，异步读取函数需每次返回指定长度的新 Uint8Array。调用方用 `for await` 按序写入新文件，失败时丢弃未完成的副本。只接收无图层及蒙版区块、无额外通道、未压缩的 RGB8 或 RGB16 PSB。同步回调接收主机字节序的样本和通道内起始像素索引。每次最多处理 1 MiB，未选择通道和原始资源不变。内嵌缩略图不会重建。不能用来修改常规分层大文件。
+
+以下第二条会产生两份 2.21 GB 样本。第三条还会产生一份 Photoshop 另存副本，需预留充足的输出空间和 Photoshop 暂存盘空间。第四条仅检查磁盘样本和已有 PNG，不打开 Photoshop。缺少重开渲染时返回 `reopen: null`。
+
+```powershell
+node scripts/verify-psd-stream.mjs
+node scripts/verify-psd-stream.mjs artifacts/stream
+./scripts/verify-psb-size.ps1 -Dir artifacts/stream -Stream
+node scripts/check-psb-stream.mjs artifacts/stream
+```
+
+### 浏览器交付复验
+
+构建 Web 生产版，准备独立校色和交付样本。在测试机提供 NotoSansSC-VF.ttf 与 Noto Sans SC (TrueType).otf。两版字体在当前 Photoshop 中可能发生同名替换，独立记录静态版警告。此对照不更改字体安装。
+
+```powershell
+pnpm web:build
+node scripts/check-psd-web.mjs artifacts/downloads artifacts/independent-run/blend artifacts/delivery/plates
+./scripts/verify-psd-web-live.ps1 -Dir artifacts/downloads
+```
 
 ### 从零排版、ICC 和像素复验
 

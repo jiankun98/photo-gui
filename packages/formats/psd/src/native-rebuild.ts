@@ -229,13 +229,38 @@ function compositeOver(dst: RgbaBuf, src: RgbaBuf, srcLeft: number, srcTop: numb
 
 type Coverage = (x: number, y: number) => number;
 
+// Four sliding box passes approximate the Gaussian at large radii. Use
+// clamped edge samples, including when the radius exceeds an entire row.
+function wideFeather(sample: Coverage, width: number, height: number, sigma: number): Coverage {
+  const radius = Math.max(1, Math.round((Math.sqrt(1 + 3 * sigma * sigma) - 1) / 2));
+  const size = width * height, a = new Float32Array(size), b = new Float32Array(size);
+  for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) a[y * width + x] = sample(x, y);
+  function blur(src: Float32Array, dst: Float32Array, lines: number, length: number, step: number, stride: number) {
+    for (let i = 0; i < lines; i++) {
+      const start = i * stride;
+      const at = (j: number) => src[start + step * Math.max(0, Math.min(length - 1, j))];
+      let sum = at(0) * (radius + 1) + at(length - 1) * Math.max(0, radius - length + 1);
+      for (let j = 1; j <= Math.min(radius, length - 1); j++) sum += at(j);
+      for (let j = 0; j < length; j++) {
+        dst[start + j * step] = sum / (2 * radius + 1);
+        sum += at(j + radius + 1) - at(j - radius);
+      }
+    }
+  }
+  for (let pass = 0; pass < 4; pass++) {
+    blur(a, b, height, width, 1, width);
+    blur(b, a, width, height, width, 1);
+  }
+  return (x, y) => a[y * width + x];
+}
+
 // Separable Gaussian for small raster feathers. Clamp at canvas edges, use
 // the mask default outside its own bounds and apply density after filtering.
 function feather(sample: Coverage, width: number, height: number, sigma: number): Coverage {
   const radius = Math.ceil(2.5 * sigma);
   const size = width * height;
-  if (!Number.isFinite(radius) || size > 16000000 || size * (2 * radius + 1) > 128000000 || radius > 512)
-    return sample; // retain the raw mask and report approximate preview
+  if (!Number.isFinite(radius) || size > 16000000 || sigma > 30000) return sample;
+  if (size * (2 * radius + 1) > 128000000 || radius > 512) return wideFeather(sample, width, height, sigma);
   const weights = Float64Array.from({ length: radius * 2 + 1 }, (_, i) =>
     Math.exp(-0.5 * ((i - radius) / sigma) ** 2));
   const total = weights.reduce((a, b) => a + b);
@@ -282,6 +307,24 @@ function buffer(dst: RgbaBuf): RgbaBuf {
 
 export function supportsBlend(mode: string) {
   return Object.hasOwn(BLENDS, mode) || mode === 'pass through';
+}
+
+// Apply color overlays to a temporary raster, preserving the layer planes.
+function overlays(layer: Layer, image: RgbaBuf): RgbaBuf {
+  if (layer.effects?.disabled || !layer.effects?.solidFill?.length || image.data instanceof Float32Array)
+    return image;
+  const data = image.data.slice(), scale = data instanceof Uint16Array ? 257 : 1;
+  for (const effect of layer.effects.solidFill) {
+    const color = effect.color, blend = BLENDS[effect.blendMode ?? 'normal'];
+    if (!blend || !color || !('r' in color) || effect.enabled === false || effect.present === false) continue;
+    const alpha = effect.opacity ?? 1;
+    for (let p = 0; p < data.length; p += 4) {
+      if (!data[p + 3]) continue;
+      const rgb = blend(color.r, color.g, color.b, data[p] / scale, data[p+1] / scale, data[p+2] / scale);
+      for (let c = 0; c < 3; c++) data[p+c] = Math.round(data[p+c] * (1 - alpha) + rgb[c] * scale * alpha);
+    }
+  }
+  return { ...image, data };
 }
 
 function paintList(dst: RgbaBuf, layers: Layer[], lockAlpha = false): void {
@@ -342,7 +385,7 @@ function paintList(dst: RgbaBuf, layers: Layer[], lockAlpha = false): void {
         if (data.BYTES_PER_ELEMENT !== dst.data.BYTES_PER_ELEMENT) throw Error('Mixed native bit depths');
         samples = data;
       }
-      compositeOver(dst, { width: image.width, height: image.height, data: samples }, left, top, opacity * (layer.fillOpacity ?? 1), blend, mask, lockAlpha);
+      compositeOver(dst, overlays(layer, { width: image.width, height: image.height, data: samples }), left, top, opacity * (layer.fillOpacity ?? 1), blend, mask, lockAlpha);
       continue;
     }
     const rgba: Uint8ClampedArray = data.BYTES_PER_ELEMENT === 2
@@ -358,7 +401,7 @@ function paintList(dst: RgbaBuf, layers: Layer[], lockAlpha = false): void {
             return out;
           })()
         : (data as Uint8ClampedArray);
-    compositeOver(dst, { width: image.width, height: image.height, data: rgba }, left, top, opacity * (layer.fillOpacity ?? 1), blend, mask, lockAlpha);
+    compositeOver(dst, overlays(layer, { width: image.width, height: image.height, data: rgba }), left, top, opacity * (layer.fillOpacity ?? 1), blend, mask, lockAlpha);
   }
 }
 

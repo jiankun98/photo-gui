@@ -42,6 +42,7 @@ export interface DesignLoadResult {
   fileName: string;
   bytes: number;
   format?: DesignFormat;
+  originalPsd?: File;
   contents?: PackageContents;
   /** 导入阶段的不支持特性（结构化降级，不是静默丢失）。 */
   unsupported?: UddUnsupportedFeature[];
@@ -208,6 +209,7 @@ export async function loadDesignFile(file: File): Promise<DesignLoadResult> {
     fileName: file.name,
     bytes: bytes.byteLength,
     format,
+    originalPsd: format === 'psd' ? file : undefined,
     contents: toPackageContents(data.scene, data.sources, data.assets, compiled.html, file.name),
     unsupported: imported.data.unsupported,
     degraded: [...imported.data.degraded, ...data.degraded],
