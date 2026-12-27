@@ -114,6 +114,8 @@ function verifyPsd(paths) {
             }
             var opts = new PhotoshopSaveOptions();
             opts.layers = true;
+            opts.alphaChannels = true;
+            opts.spotColors = true;
             doc.saveAs(new File(paths.copy), opts, true);
             return info;
         });

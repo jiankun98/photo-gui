@@ -8,7 +8,7 @@ import { resolveChromium } from '../packages/agent/dist/cli/node-rasterizer.js';
 import { startStaticServer } from '../packages/core/dist/renderer/server.js';
 import { editPsdChannels, inspectPsdTextLayout } from '../packages/formats/psd/dist/index.js';
 
-const [out, blend, plates, fonts = 'C:/Windows/Fonts'] = process.argv.slice(2);
+const [out, blend, plates, fonts = 'C:/Windows/Fonts', advanced] = process.argv.slice(2);
 mkdirSync(out);
 const { chromium } = createRequire(new URL('../packages/core/package.json', import.meta.url))('playwright-core');
 const server = await startStaticServer('packages/web/dist');
@@ -76,6 +76,17 @@ try {
   assert.ok(channel.equals(expected.bytes));
   writeFileSync(join(out, 'Channel-reference.psd'), expected.bytes);
   await click('关闭');
+  if (advanced) {
+    const input = join(advanced, 'CMYK16-source.psd');
+    await open(input);
+    await click('通道编辑');
+    await field('plane').selectOption({ label: 'Vermilion · 专色' });
+    const spot = await download('Spot');
+    const reference = await editPsdChannels(readFileSync(input), { edits: [{ channel: 'spot', spot: 'Vermilion',
+      edit({ data }) { for (let i = 0; i < data.length; i++) data[i] = 65535 - data[i]; } }] });
+    assert.ok(spot.equals(reference.bytes));
+    await click('关闭');
+  }
   await open(join(blend, 'Blend.psd'));
   await click('ICC 校色');
   const ref = readFileSync(join(blend, 'Japan.psd'));

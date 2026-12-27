@@ -250,15 +250,26 @@ const { bytes, warnings } = await editPsdChannels(input, {
 ```
 
 - 回调同步原地修改一维平面，按从左至右、从上到下存储。默认沿用容器类型。支持 RGB 的 `red/green/blue`、CMYK 的 `cyan/magenta/yellow/black`，及已有的 `alpha`、`mask`。蒙版宽高独立于图层。8/16 位分别为 Uint8Array、Uint16Array，数值增大代表墨量或覆盖率增加。RGB32 为 Float32Array，颜色可超过 1，蒙版与透明度须在 0–1 内。
-- 本路径保留原 ICC 配置与未改动通道的压缩载荷。切换容器时会转换 RLE 行长度表。分色编辑不经过 RGB。CMYK 要求最终合成图不透明。画布和单层均限制 1600 万像素，解码时还受内存限制。32 位 RGB 写入 ZIP 预测编码。额外专色、重复 ID、无效样本和未绑定通道会报错。
+- 本路径保留原 ICC 配置与未改动通道的压缩载荷。切换容器时会转换 RLE 行长度表。分色编辑不经过 RGB。CMYK8/16 合成会单独写入透明度，按白纸底色保存反相分色。画布和单层均限制 1600 万像素，解码时还受内存限制。32 位 RGB 写入 ZIP 预测编码。重复 ID、无效样本和未绑定通道会报错。
+- `{ channel: 'spot', spot: 'Vermilion', edit }` 通过唯一名称编辑已有的 RGB/CMYK 8/16 位专色版。用 `await listPsdChannels(bytes)` 枚举。0 表示无墨，满量程表示满墨。仅编辑专色且容器不变时，直接替换合成数据的额外平面，原始图层和印刷色样本不变。支持原始或 PackBits 压缩，保存的选区不作为专色，额外通道总计至多 3200 万个样本。通道描述与平面数不匹配时拒绝写入。ICC 转换接口的限制仍然独立生效。
+- 复合蒙版的 `mask` 操作编辑用户像素蒙版，保留独立的矢量路径。如果存在 -3 用户蒙版，会同时刷新 -2 合成缓存。按每像素 4 × 4 采样计算三次曲线、奇偶或非零绕组、合并、相减、相交和排除，再应用密度和羽化。复杂度超限时拒绝生成。
 - 合成预览考虑栅格蒙版、剪贴栈、组透明度和常见混合模式，包括强光、差值、排除。小范围羽化使用两遍高斯滤波，半径取羽化量的 2.5 倍向上取整。半径超过 512 或单遍采样超过 1.28 亿次时，改用四轮滑动窗口近似高斯滤波。RGB8/16 支持以临时像素计算实色叠加预览。羽化参数和原始蒙版始终保留。图层效果、调整层、矢量及羽化蒙版等会提示预览近似，交付前请检查 `warnings` 和 Photoshop 实机外观。
-- 嵌入对象使用 `{ layerId: 8, embedded: [{ layerId: 23, channel: 'red', edit }] }`。支持同位深 RGB PSD/PSB，最多三层嵌套。所有共享实例同时更新。支持完整边界内的缩放、镜像、仿射旋转和凸四边形透视。使用逆投影和原生位深的预乘透明度双线性采样。边界按像素中心取样，强制在 Photoshop 重新插值后可能有差异。裁切边界、退化或非凸投影、网格变形、滤镜及外链写入会失败。只保留外链记录，不读取外部路径。可传 `availableLinks: new Set([...])`，按链接 GUID 识别缺失资源，未传时提示未核验。
+- 嵌入对象使用 `{ layerId: 8, embedded: [{ layerId: 23, channel: 'red', edit }] }`。支持同位深 RGB PSD/PSB，最多三层嵌套。所有共享实例同时更新。支持完整边界内的缩放、镜像、仿射旋转和凸四边形透视。使用逆投影和原生位深的预乘透明度双线性采样。边界按像素中心取样，强制在 Photoshop 重新插值后可能有差异。裁切边界、退化或非凸投影、网格变形及外链写入会失败。只保留外链记录，不读取外部路径。可传 `availableLinks: new Set([...])`，按链接 GUID 识别缺失资源，未传时提示未核验。
+
+- 支持单个启用的正常模式高斯模糊、方框模糊或反相智能滤镜。同步刷新嵌入内容、匹配实例的 FEid 原始像素和滤镜结果，保留参数。多滤镜叠加、自定义滤镜蒙版及其他滤镜不支持重算。程序模糊核与 Photoshop 有取整和边缘差异。
+
+用下方交付脚本生成 `plates` 目录后，可重建 Photoshop 对照稿并验证另存副本。每次使用新输出目录。
+
+```powershell
+node scripts/verify-psd-advanced.mjs
+./scripts/verify-psd-advanced-live.ps1 -Plates artifacts/delivery/plates -OutDir artifacts/advanced
+```
 
 ### 字体交付与大文件复验
 
 `await preflightPsdFonts(input, fontBinaries)` 从有效 Txt2 排版中提取实际使用的字体、版本、设计轴和图层。第二个参数为待交付的字体文件字节数组。按 PostScript 名和可变字体命名实例比对，报告 `matched`、`missing`、`ambiguous`、`version-mismatch`、`unknown-version` 或 `axis-mismatch`。返回的 `inventory` 列出所有同名候选的 SHA-256、版本和命名实例坐标。即使静态版与可变版使用同一 PostScript 名，也会检查是否有字体轴冲突。版本相同也可能有不同字形集，交付仍需匹配字体二进制。不会扫描系统或安装字体。
 
-构建后可运行以下命令。前两条离线执行。第三条在 Windows Photoshop 环境中使用内嵌 Japan Color 2001 Coated 配置的 PSD。实机检查包含独立预期图、逐通道对照、打开和另存重开，覆盖超出普通 PSD 宽度限制的 32768 × 256 PSB。该大尺寸控制文件约 66 MB，未验证数 GB 的文件。峰值内存取自独立 Node 进程，包含样本生成及回读。
+构建后可运行以下命令。前两条离线执行。第三条在 Windows Photoshop 环境中使用内嵌 Japan Color 2001 Coated 配置的 PSD。实机检查包含独立预期图、逐通道对照、打开和另存重开，覆盖超出普通 PSD 宽度限制的 32768 × 256 PSB。该控制文件约 66 MB，数 GB 文件另用下方流式测试。峰值内存取自独立 Node 进程，包含样本生成及回读。
 
 ```powershell
 node scripts/verify-psd-channels.mjs
@@ -270,7 +281,7 @@ node scripts/verify-psd-portability.mjs
 
 ### 流式编辑超大 PSB
 
-`streamFlatPsb(source, channel, edit)` 接受 `{ size, read(offset, length) }`，异步读取函数需每次返回指定长度的新 Uint8Array。调用方用 `for await` 按序写入新文件，失败时丢弃未完成的副本。只接收无图层及蒙版区块、无额外通道、未压缩的 RGB8 或 RGB16 PSB。同步回调接收主机字节序的样本和通道内起始像素索引。每次最多处理 1 MiB，未选择通道和原始资源不变。内嵌缩略图不会重建。不能用来修改常规分层大文件。
+`streamFlatPsb(source, channel, edit)` 接受 `{ size, read(offset, length) }`，异步读取函数需每次返回指定长度的新 Uint8Array。调用方用 `for await` 按序写入新文件，失败时丢弃未完成的副本。只接收无图层、无额外通道、未压缩的 RGB8 或 RGB16 PSB。允许 Photoshop 另存的空图层记录和已识别的文档元数据区块，遇到非空图层、全局图层蒙版或未知区块时拒绝写入。同步回调接收主机字节序的样本和通道内起始像素索引。每次最多处理 1 MiB，未选择通道和原始资源不变。内嵌缩略图不会重建。不能用来修改常规分层大文件。
 
 以下第二条会产生两份 2.21 GB 样本。第三条还会产生一份 Photoshop 另存副本，需预留充足的输出空间和 Photoshop 暂存盘空间。第四条仅检查磁盘样本和已有 PNG，不打开 Photoshop。缺少重开渲染时返回 `reopen: null`。
 
@@ -280,6 +291,8 @@ node scripts/verify-psd-stream.mjs artifacts/stream
 ./scripts/verify-psb-size.ps1 -Dir artifacts/stream -Stream
 node scripts/check-psb-stream.mjs artifacts/stream
 ```
+
+另存阶段完成后会立即记录结果。重开失败时可在新的 Photoshop 会话中执行 `./scripts/verify-psb-size.ps1 -Dir artifacts/stream -Stream -Stage Reopen`，复用已有副本。指定 `-ResultDir` 可单独保存重开记录和缩图。把原稿、编辑稿和重开的三张 PNG 放在同一目录，作为 `check-psb-stream.mjs` 的第二个路径参数即可分离大文件和报告。
 
 ### 浏览器交付复验
 

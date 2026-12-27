@@ -34,6 +34,20 @@ for (const depth of [8, 16]) {
   expected.fill(182, 44 + length, 44 + 2 * length);
   assert.ok((await run(input)).equals(expected));
   await assert.rejects(run(input.subarray(0, -1)), /length/);
+  const meta = Buffer.alloc(32);
+  meta.write('8B64cinf', 12);
+  meta.writeUInt32BE(3, 24);
+  const withInfo = b => {
+    const copy = Buffer.concat([b.subarray(0, 42), meta, b.subarray(42)]);
+    copy.writeUInt32BE(meta.length, 38);
+    return copy;
+  };
+  assert.ok((await run(withInfo(input))).equals(withInfo(expected)));
+  meta.write('Lr16', 16);
+  await assert.rejects(run(withInfo(input)), /flat/);
+  meta.write('cinf', 16);
+  meta[7] = 4;
+  await assert.rejects(run(withInfo(input)), /flat/);
   input[43] = 1;
   await assert.rejects(run(input), /uncompressed/);
   input[43] = 0; input[41] = 1;

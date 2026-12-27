@@ -1,14 +1,15 @@
 [CmdletBinding()]
-param([Parameter(Mandatory=$true)][string]$Dir, [switch]$Stream)
+param([Parameter(Mandatory=$true)][string]$Dir, [switch]$Stream,
+    [ValidateSet('All','Save','Reopen')][string]$Stage = 'All', [string]$ResultDir = $Dir)
 $ErrorActionPreference = 'Stop'
 $root = (Get-Item -LiteralPath $Dir).FullName
 $copy = Join-Path $root 'Panorama-resaved.psb'
-if (Test-Path -LiteralPath $copy) { throw 'Select fresh outputs' }
-$paths = ConvertTo-Json -Compress -InputObject @{ input = (Join-Path $root 'Panorama.psb'); output = $copy
-    stream = [bool]$Stream
-    source = (Join-Path $root 'Original.psb')
-    prefix = (Join-Path $root 'Panorama')
-}
+if ($Stage -eq 'Reopen' -and !(Test-Path -LiteralPath $copy -PathType Leaf)) { throw 'Missing Photoshop copy' }
+if ($Stage -ne 'Reopen' -and (Test-Path -LiteralPath $copy)) { throw 'Select fresh outputs' }
+$dest = [IO.Directory]::CreateDirectory($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ResultDir)).FullName
+$app = New-Object -ComObject Photoshop.Application
+$steps = if ($Stage -eq 'All') { 'Save','Reopen' } else { $Stage }
+$report = @{}
 $common = Get-Content "$PSScriptRoot/psd-live-check.jsx" -Raw -Encoding UTF8
 $script = @'
 function verifyLarge(paths) {
@@ -24,28 +25,32 @@ function verifyLarge(paths) {
             doc.resizeImage(UnitValue(1024, 'px'), null, null, ResampleMethod.NEARESTNEIGHBOR);
             renderFlatPng(doc, paths.prefix + '-' + stage + '.png', false);
         }
-        if (paths.stream) withOpenedPsd(paths.source, function(doc) { preview(doc, 'source'); });
-        var start = new Date().getTime();
-        withOpenedPsd(paths.input, function(doc) {
-            report.openMs = new Date().getTime() - start;
-            report.open = inspectDoc(doc);
-            var descriptor = new ActionDescriptor(), opts = new ActionDescriptor();
-            opts.putBoolean(sid('maximizeCompatibility'), true);
-            descriptor.putObject(sid('as'), sid('largeDocumentFormat'), opts);
-            descriptor.putPath(sid('in'), new File(paths.output));
-            descriptor.putBoolean(sid('copy'), true);
-            var save = new Date().getTime();
-            executeAction(sid('save'), descriptor, DialogModes.NO);
-            report.saveMs = new Date().getTime() - save;
-            if (paths.stream) preview(doc, 'edited');
-        });
-        start = new Date().getTime();
-        report.reopen = withOpenedPsd(paths.output, function(doc) {
-            var state = inspectDoc(doc);
-            report.reopenMs = new Date().getTime() - start;
-            if (paths.stream) preview(doc, 'reopen');
-            return state;
-        });
+        var start;
+        if (paths.step === 'Save') {
+            if (paths.stream) withOpenedPsd(paths.source, function(doc) { preview(doc, 'source'); });
+            start = new Date().getTime();
+            withOpenedPsd(paths.input, function(doc) {
+                report.openMs = new Date().getTime() - start;
+                report.open = inspectDoc(doc);
+                var descriptor = new ActionDescriptor(), opts = new ActionDescriptor();
+                opts.putBoolean(sid('maximizeCompatibility'), true);
+                descriptor.putObject(sid('as'), sid('largeDocumentFormat'), opts);
+                descriptor.putPath(sid('in'), new File(paths.output));
+                descriptor.putBoolean(sid('copy'), true);
+                var save = new Date().getTime();
+                executeAction(sid('save'), descriptor, DialogModes.NO);
+                report.saveMs = new Date().getTime() - save;
+                if (paths.stream) preview(doc, 'edited');
+            });
+        } else {
+            start = new Date().getTime();
+            report.reopen = withOpenedPsd(paths.output, function(doc) {
+                var state = inspectDoc(doc);
+                report.reopenMs = new Date().getTime() - start;
+                if (paths.stream) preview(doc, 'reopen');
+                return state;
+            });
+        }
         return toJ(report);
     } finally {
         app.displayDialogs = dialogs;
@@ -54,12 +59,23 @@ function verifyLarge(paths) {
     }
 }
 '@
-$app = New-Object -ComObject Photoshop.Application
-$json = $app.DoJavaScript("(function(){`n$common`n$script`nreturn verifyLarge($paths);})()")
-[IO.File]::WriteAllText((Join-Path $root 'photoshop.json'), $json, [Text.UTF8Encoding]::new($false))
-$result = $json | ConvertFrom-Json
-$height = if ($Stream) { 11264 } else { 256 }
-foreach ($stage in @($result.open, $result.reopen)) {
-    if ($stage.bits -ne 16 -or $stage.w -ne 32768 -or $stage.h -ne $height -or $stage.layerCount -ne 1) { throw 'PSB mismatch' }
+foreach ($step in $steps) {
+    $paths = ConvertTo-Json -Compress -InputObject @{ input = (Join-Path $root 'Panorama.psb'); output = $copy
+        stream = [bool]$Stream
+        source = (Join-Path $root 'Original.psb')
+        step = $step
+        prefix = (Join-Path $dest 'Panorama')
+    }
+    $json = $app.DoJavaScript("(function(){`n$common`n$script`nreturn verifyLarge($paths);})()")
+    $result = $json | ConvertFrom-Json
+    foreach ($item in $result.PSObject.Properties) { $report[$item.Name] = $item.Value }
+    $height = if ($Stream) { 11264 } else { 256 }
+    $state = if ($step -eq 'Save') { $result.open } else { $result.reopen }
+    if ($state.bits -ne 16 -or $state.w -ne 32768 -or $state.h -ne $height -or $state.layerCount -ne 1) { throw 'PSB mismatch' }
+    # Persist the successful save even if a later COM call fails. -Stage Reopen
+    # can be run in a fresh Photoshop session without overwriting the large copy.
+    $name = if ($Stage -eq 'Reopen') { 'reopen.json' } else { 'photoshop.json' }
+    $json = $report | ConvertTo-Json -Depth 20 -Compress
+    [IO.File]::WriteAllText((Join-Path $dest $name), $json, [Text.UTF8Encoding]::new($false))
 }
 Write-Output $json

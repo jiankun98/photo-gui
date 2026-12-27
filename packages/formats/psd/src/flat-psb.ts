@@ -28,10 +28,31 @@ export async function* streamFlatPsb(source: PsbSource, channel: 'red' | 'green'
       head.getUint16(24) !== 3 || head.getUint32(26) !== 0)
     throw Error('Expected RGB8/16 PSB without extra channels');
   const resources = view(await read(30, 4)).getUint32(0);
-  const layers = view(await read(34 + resources, 10));
-  if (layers.getBigUint64(0) !== 0n || layers.getUint16(8) !== 0)
-    throw Error('Streaming requires a flat uncompressed PSB');
-  const start = 44 + resources, plane = height * width * (bits / 8);
+  const section = 42 + resources;
+  const length = Number(view(await read(section - 8, 8)).getBigUint64(0));
+  const end = section + length;
+  function unsupported(): never { throw Error('Streaming requires a flat uncompressed PSB'); }
+  if (length) {
+    // Photoshop keeps global metadata even on a flattened PSB. Accept only
+    // known non-layer blocks after empty layer info and global layer mask.
+    if (length < 12 || end > size - 2) unsupported();
+    const info = view(await read(section, 12));
+    if (info.getBigUint64(0) || info.getUint32(8)) unsupported();
+    const allowed = new Set(['8BIMCAI ', '8BIMOCIO', '8BIMGenI', '8B64FMsk', '8B64cinf']);
+    let blocks = 0;
+    for (let p = section + 12; p < end;) {
+      if (++blocks > 1024 || end - p < 12) unsupported();
+      const tag = String.fromCharCode(...await read(p, 8));
+      if (!allowed.has(tag)) unsupported();
+      const wide = tag.startsWith('8B64');
+      const n = view(await read(p + 8, wide ? 8 : 4));
+      const payload = wide ? Number(n.getBigUint64(0)) : n.getUint32(0);
+      p += (wide ? 16 : 12) + Math.ceil(payload / 4) * 4;
+      if (p > end) unsupported();
+    }
+  }
+  if (view(await read(end, 2)).getUint16(0)) unsupported();
+  const start = end + 2, plane = height * width * (bits / 8);
   if (start + 3 * plane !== size) throw Error('PSB pixel length mismatch');
   const batch = 1024 * 1024;
   for (let offset = 0; offset < start; offset += batch)

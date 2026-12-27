@@ -10,7 +10,7 @@ const status = { matched: '版本与字体轴匹配', ambiguous: '同名字体�
   missing: '未找到字体', 'axis-mismatch': '字体轴不匹配，请核对静态版与可变版',
   'unknown-version': '版本未知', 'version-mismatch': '版本不匹配' };
 const names = { red: '红', green: '绿', blue: '蓝', alpha: '透明度', mask: '蒙版',
-  cyan: '青', magenta: '品红', yellow: '黄', black: '黑' };
+  cyan: '青', magenta: '品红', yellow: '黄', black: '黑', spot: '专色' };
 type Mode = keyof typeof labels;
 const bytes = async (file: File) => new Uint8Array(await file.arrayBuffer());
 
@@ -120,7 +120,7 @@ export default function PsdTools({ original, dirty, close }: { original?: File; 
         </>}
         {mode === 'channel' && <>
           <label>反转通道<select name="plane" required>{planes.map((p, i) =>
-            <option key={i} value={i}>{p.path} · {names[p.channel]}  #{p.layerId}</option>)}</select></label>
+            <option key={i} value={i}>{p.path} · {names[p.channel]}{'layerId' in p && '  #' + p.layerId}</option>)}</select></label>
           <small>按原位深反转选中通道。32 位按 1 减去原值计算，超白值会变为负值。</small>
         </>}
         {mode === 'fonts' && <label>待核对字体<input type="file" multiple required name="fonts" accept=".otf,.ttf" /></label>}

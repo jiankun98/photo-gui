@@ -23,5 +23,8 @@ Write-Output "Static font control opened with $($data.open.warnings) warnings an
 # Both RGB16 controls are untagged. Only the color conversion has a profile.
 & "$PSScriptRoot/verify-psd-p0-live.ps1" -Paths @("$root/Channel.psd","$root/Channel-reference.psd") -OutDir "$root/color-live"
 & "$PSScriptRoot/verify-psd-p0-live.ps1" -Paths @("$root/Blend-web.psd") -OutDir "$root/color-live" -CompareSRGB
+if (Test-Path -LiteralPath "$root/Spot.psd") {
+    & "$PSScriptRoot/verify-psd-p0-live.ps1" -Paths @("$root/Spot.psd") -OutDir "$root/color-live"
+}
 node "$PSScriptRoot/check-psd-web-live.mjs" $root
 if ($LASTEXITCODE) { throw 'Web download comparison failed' }

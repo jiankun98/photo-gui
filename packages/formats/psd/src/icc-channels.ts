@@ -34,6 +34,15 @@ export function merged(doc: Psd) {
   const { width, height, rawCompositeData: data, bitsPerChannel: bits, colorMode: mode } = doc;
   if (!data || !bits || !mode || doc.channels !== mode || doc.rawCompositeDataInfo?.globalAlpha)
     throw Error('ICC proof requires an opaque composite without spot channels');
+  return samples({ colorMode: mode, bitsPerChannel: bits, large: !!doc.rawCompositeDataInfo?.large,
+    channels: mergedPlanes(doc) }, width, height);
+}
+
+// Composite PackBits tables precede all channel payloads. Split them back
+// into per-plane streams, skipping allocation for unwanted color channels.
+export function mergedPlanes(doc: Psd, first = 0) {
+  const { width, height, rawCompositeData: data, bitsPerChannel: bits, channels: mode } = doc;
+  if (!data || !bits || !mode) throw Error('Missing merged planes');
   const large = !!doc.rawCompositeDataInfo?.large;
   const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
   const compression = view.getUint16(0);
@@ -47,13 +56,14 @@ export function merged(doc: Psd) {
     const start = 2 + id * table;
     for (let i = start; i < start + table; i += rowBytes) size += large ? view.getUint32(i) : view.getUint16(i);
     if (cursor + size > data.length) throw Error('Truncated merged channel');
+    if (id < first) { cursor += size; continue; }
     const plane = new Uint8Array(table + size);
     if (table) plane.set(data.subarray(start, start + table));
     plane.set(data.subarray(cursor, cursor + size), table);
     channels.push({ id, data: plane, compression });
     cursor += size;
   }
-  return samples({ colorMode: mode, bitsPerChannel: bits, large, channels }, width, height);
+  return channels;
 }
 
 function plane(data: Samples, n: number, c: number) {
@@ -75,15 +85,20 @@ export function encoded(raw: LayerRawData, data: Samples, mode: number): LayerRa
 }
 
 // The normal ag-psd composite writer expects RGBA and would convert CMYK again.
-export function setMerged(bytes: Uint8Array, data: Samples, mode: number, large: boolean) {
+export function setMerged(bytes: Uint8Array, data: Samples, mode: number, large: boolean, alpha?: Samples, extras: Samples[] = []) {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   let p = 26;
   for (let i = 0; i < 2; i++) p += 4 + view.getUint32(p);
   if (large && view.getUint32(p)) throw Error('Layer section exceeds addressable range');
   p += large ? 8 + view.getUint32(p + 4) : 4 + view.getUint32(p);
-  if (p > bytes.length || view.getUint16(12) !== mode) throw Error('Unexpected composite header');
-  const out = new Uint8Array(p + 2 + data.byteLength);
+  if (p > bytes.length || view.getUint16(12) !== mode + Number(!!alpha)) throw Error('Unexpected composite header');
+  const tail = alpha ? [alpha, ...extras] : extras;
+  const size = data.byteLength / mode;
+  if (tail.some(a => a.byteLength !== size)) throw Error('Mismatched extra channel size');
+  const out = new Uint8Array(p + 2 + data.byteLength + size * tail.length);
   out.set(bytes.subarray(0, p));
   for (let c = 0; c < mode; c++) out.set(plane(data, mode, c), p + 2 + c * data.byteLength / mode);
+  tail.forEach((a, i) => out.set(plane(a, 1, 0), p + 2 + (mode + i) * size));
+  new DataView(out.buffer).setUint16(12, mode + tail.length);
   return out;
 }

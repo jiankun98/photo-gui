@@ -6,7 +6,8 @@ import { join } from 'node:path';
 import assert from 'node:assert/strict';
 import { precisionChecks } from './precision-checks.mjs';
 
-const root = process.argv[2];
+import { streamFlatPsb } from '../packages/formats/psd/dist/index.js';
+const root = process.argv[2], proofs = process.argv[3] ?? root;
 const input = await open(join(root, 'Panorama.psb'));
 const saved = await open(join(root, 'Panorama-resaved.psb'));
 async function exact(file, buf, offset) {
@@ -46,14 +47,29 @@ try {
     }
   }
   assert.ok(peak <= 1);
-  const { compare } = precisionChecks(root, {});
+  let position = 0;
+  const source = { size: (await saved.stat()).size, read: (p, n) => exact(saved, Buffer.alloc(n), p) };
+  for await (const bytes of streamFlatPsb(source, 'red', v => {
+    for (let i = 0; i < v.length; i++) v[i] = 65535 - v[i];
+  })) {
+    if (position >= b.start) {
+      const rel = position - b.start;
+      const original = await exact(saved, x.subarray(0, bytes.length), position);
+      if (rel < b.length / 3) for (let i = 0; i < bytes.length; i += 2)
+        assert.equal(bytes.readUInt16BE(i) + original.readUInt16BE(i), 65535);
+      else assert.ok(original.equals(bytes));
+    }
+    position += bytes.length;
+  }
+  assert.equal(position, source.size);
+  const { compare } = precisionChecks(proofs, {});
   const change = compare('Panorama-source.png', 'Panorama-edited.png');
   assert.ok(change.changed);
-  const reopen = existsSync(join(root, 'Panorama-reopen.png'))
+  const reopen = existsSync(join(proofs, 'Panorama-reopen.png'))
     ? compare('Panorama-edited.png', 'Panorama-reopen.png') : null;
   if (reopen) assert.equal(reopen.changed, 0);
-  const report = { samples: a.length / 2, peak, changed, change, reopen };
-  writeFileSync(join(root, 'metrics.json'), JSON.stringify(report, null, 2));
+  const report = { streamedBytes: position, samples: a.length / 2, peak, changed, change, reopen };
+  writeFileSync(join(proofs, 'metrics.json'), JSON.stringify(report, null, 2));
   console.log(report);
 } finally {
   await input.close();

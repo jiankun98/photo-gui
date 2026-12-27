@@ -1,7 +1,10 @@
 import { getLayerImageData, readPsd, writePsdUint8Array, type Layer, type Psd, type PixelData } from 'ag-psd';
 import { zlibSync } from 'fflate';
 import { ensureReaderHooks } from './importer.js';
-import { composeHighDepth, composeLayersRgba, nativeChannels, replaceColorModeDataSection, supportsBlend } from './native-rebuild.js';
+import { coverage, composeHighDepth, composeLayersRgba, nativeChannels, replaceColorModeDataSection, supportsBlend } from './native-rebuild.js';
+import { alignGlobalMask } from './global-mask.js';
+import { filterCache } from './smart-filter.js';
+import { extraChannels, spotNames } from './extra-channels.js';
 import { setMerged } from './icc-channels.js';
 
 export interface Plane {
@@ -11,9 +14,14 @@ export interface Plane {
   readonly data: Uint8Array | Uint16Array | Float32Array;
 }
 
-export type ChannelEdit = {
+type RasterEdit = {
   layerId: number;
   channel: 'red' | 'green' | 'blue' | 'cyan' | 'magenta' | 'yellow' | 'black' | 'alpha' | 'mask';
+  edit: (plane: Plane) => void;
+};
+export type ChannelEdit = RasterEdit | {
+  channel: 'spot';
+  spot: string;
   edit: (plane: Plane) => void;
 } | {
   layerId: number;
@@ -58,33 +66,35 @@ export function listPsdChannels(input: Uint8Array) {
   ensureReaderHooks();
   const doc = readPsd(input, { useRawData: true, skipThumbnail: true, skipCompositeImageData: true,
     skipLinkedFilesData: true, totalMemoryLimit: 512 * 1024 * 1024 });
-  type Name = Extract<ChannelEdit, { channel: string }>['channel'];
+  type Name = RasterEdit['channel'];
   const names: Name[] = doc.colorMode === 4 ? ['cyan', 'magenta', 'yellow', 'black'] : ['red', 'green', 'blue'];
   const result: { layerId: number; path: string; channel: Name }[] = [];
   function visit(layer: Layer, parent: string) {
     const path = parent + (layer.name || '#' + layer.id);
     if (layer.id && layer.rawData) for (const { id, data } of layer.rawData.channels) {
-      const channel = id === -2 ? 'mask' : id === -1 ? 'alpha' : names[id];
+      const channel = id === (layer.realMask ? -3 : -2) ? 'mask' : id === -1 ? 'alpha' : names[id];
       if (!channel || !data?.length || (channel === 'mask'
-        ? !layer.mask || layer.realMask || layer.mask.fromVectorData
+        ? !layer.mask || (!layer.realMask && layer.mask.fromVectorData)
         : layer.text || layer.placedLayer || layer.children || layer.vectorFill || layer.adjustment)) continue;
       result.push({ layerId: layer.id, path, channel });
     }
     layer.children?.forEach(l => visit(l, path + ' / '));
   }
   if (doc.colorMode === 3 || doc.colorMode === 4) doc.children?.forEach(l => visit(l, ''));
-  return result;
+  const spots = doc.bitsPerChannel === 32 ? [] : spotNames(doc).map(spot =>
+    ({ path: spot, spot, channel: 'spot' as const }));
+  return [...result, ...spots];
 }
 
-function patch(layer: Layer, op: Extract<ChannelEdit, { channel: string }>) {
+function patch(doc: Psd, layer: Layer, op: RasterEdit) {
   const raw = layer.rawData;
   const mask = op.channel === 'mask';
-  const rect = mask ? layer.mask : layer;
-  if (!raw || !rect || (mask ? layer.realMask || layer.mask?.fromVectorData :
+  const rect = mask ? layer.realMask ?? layer.mask : layer;
+  if (!raw || !rect || (mask ? (layer.realMask ?? layer.mask)?.fromVectorData :
       layer.text || layer.placedLayer || layer.children || layer.vectorFill || layer.adjustment))
     throw Error('Expected an editable raster channel at ID ' + op.layerId);
   const names = raw.colorMode === 4 ? ['cyan', 'magenta', 'yellow', 'black'] : ['red', 'green', 'blue'];
-  const id = mask ? -2 : op.channel === 'alpha' ? -1 : names.indexOf(op.channel);
+  const id = mask ? (layer.realMask ? -3 : -2) : op.channel === 'alpha' ? -1 : names.indexOf(op.channel);
   if (id === -1 && op.channel !== 'alpha') throw Error('Channel does not match document mode');
   const channels = raw.channels.filter(c => c.id === id);
   if (channels.length !== 1 || !channels[0].data?.length) throw Error('Missing or duplicate channel ' + op.channel);
@@ -101,27 +111,46 @@ function patch(layer: Layer, op: Extract<ChannelEdit, { channel: string }>) {
   const invert = raw.colorMode === 4 && id >= 0;
   const max = raw.bitsPerChannel === 16 ? 65535 : 255;
   for (let i = 0; i < count; i++) data[i] = invert ? max - decoded.data[4 * i] : decoded.data[4 * i];
-  if (op.edit.constructor.name === 'AsyncFunction') throw Error('Channel edits must be synchronous');
-  const result: unknown = op.edit({ width, height, data });
+  runEdit(op.edit, { width, height, data });
+  if (data instanceof Float32Array &&
+      data.some(v => !Number.isFinite(v) || (id < 0 && (v < 0 || v > 1)))) throw Error('Invalid native channel samples');
+  channel.data = encode(data, invert, width);
+  channel.compression = data instanceof Float32Array ? 3 : 2;
+  if (mask && layer.realMask) {
+    const cache = raw.channels.find(c => c.id === -2);
+    if (!cache || !layer.mask || !layer.vectorMask) throw Error('Unsupported compound mask');
+    const sample = coverage(layer, doc);
+    const merged = raw.bitsPerChannel === 32 ? new Float32Array(doc.width * doc.height) :
+      raw.bitsPerChannel === 16 ? new Uint16Array(doc.width * doc.height) : new Uint8Array(doc.width * doc.height);
+    for (let i = 0; i < merged.length; i++) {
+      const v = sample?.(i % doc.width, Math.floor(i / doc.width)) ?? 1;
+      merged[i] = raw.bitsPerChannel === 32 ? v : Math.round(max * v);
+    }
+    Object.assign(layer.mask, { left: 0, top: 0, right: doc.width, bottom: doc.height, fromVectorData: true });
+    cache.data = encode(merged, false, doc.width);
+    cache.compression = channel.compression;
+  }
+}
+
+function runEdit(edit: RasterEdit['edit'], { width, height, data }: Plane) {
+  if (edit.constructor.name === 'AsyncFunction') throw Error('Channel edits must be synchronous');
+  const result: unknown = edit({ width, height, data });
   if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
     void Promise.resolve(result).catch(() => undefined);
     throw Error('Channel edits must be synchronous');
   }
-  if (data.length !== count || (data instanceof Float32Array &&
-      data.some(v => !Number.isFinite(v) || (id < 0 && (v < 0 || v > 1))))) throw Error('Invalid native channel samples');
-  channel.data = encode(data, invert, width);
-  channel.compression = data instanceof Float32Array ? 3 : 2;
+  if (data.length !== width * height) throw Error('Invalid native channel samples');
 }
 
 // CMYK planes in a PSD are inverted. Blend them as additive components in
 // two passes with identical transparency. The second pass carries K in R.
-function composite(doc: Psd) {
+function composite(doc: Psd): PixelData & { black?: PixelData['data'] } {
   const { width, height, children = [], bitsPerChannel: bits, colorMode } = doc;
   function render(layers: Layer[]): PixelData {
     return { width, height, data: bits === 8 ? composeLayersRgba(layers, width, height) :
       composeHighDepth(layers, width, height, bits!) };
   }
-  if (colorMode === 3) return { image: render(children) };
+  if (colorMode === 3) return render(children);
   function project(layer: Layer, black: boolean): Layer {
     const raw = layer.rawData;
     if (layer.children) return { ...layer, children: layer.children.map(l => project(l, black)) };
@@ -129,16 +158,9 @@ function composite(doc: Psd) {
     return { ...layer, effects: undefined, rawData: { ...raw, colorMode: 3, channels: raw.channels
       .filter(c => c.id < 0 || (black ? c.id === 3 : c.id < 3)).map(c => c.id === 3 ? { ...c, id: 0 } : c) } };
   }
-  const cmy = render(children.map(l => project(l, false))).data;
-  const k = render(children.map(l => project(l, true))).data;
-  const inks = bits === 16 ? new Uint16Array(cmy.length) : new Uint8Array(cmy.length);
-  const max = bits === 16 ? 65535 : 255;
-  for (let i = 0; i < cmy.length; i += 4) {
-    if (cmy[i + 3] !== max) throw Error('CMYK channel edits require an opaque composite');
-    for (let c = 0; c < 3; c++) inks[i + c] = max - cmy[i + c];
-    inks[i + 3] = max - k[i];
-  }
-  return { inks };
+  const image = render(children.map(l => project(l, false)));
+  const black = render(children.map(l => project(l, true))).data;
+  return { ...image, black };
 }
 
 // Sample pixel centers in the original object. In the basis of the two
@@ -206,7 +228,7 @@ function transformCache(layer: Layer, image: PixelData): PixelData {
   return { width, height, data };
 }
 
-function updateCache(layer: Layer, image: PixelData) {
+function updateCache(doc: Psd, layer: Layer, image: PixelData) {
   const placed = layer.placedLayer!, raw = layer.rawData;
   const { width: w, height: h } = image;
   // Photoshop and ag-psd both emit an identity 4x4 warp mesh for unwarped instances.
@@ -214,9 +236,24 @@ function updateCache(layer: Layer, image: PixelData) {
   const identity = !warp || warp.style === 'none' || (warp.style === 'custom' && !warp.value &&
     !warp.perspective && !warp.perspectiveOther && warp.uOrder === 4 && warp.vOrder === 4 && points?.length === 16 &&
     points.every((p, i) => Math.abs(p.x - w * (i % 4) / 3) < 1e-6 && Math.abs(p.y - h * Math.floor(i / 4) / 3) < 1e-6));
-  if (!raw || placed.external || placed.filter || !identity)
-    throw Error('Embedded image requires instances without filters or warps');
-  const { width, height, data } = transformCache(layer, image);
+  if (!raw || placed.external || !identity)
+    throw Error('Embedded image requires instances without external references or warps');
+  const original = transformCache(layer, image);
+  const cache = doc.filterEffectsMasks?.filter(m => m.id === placed.placed);
+  if (placed.filter && cache?.length) {
+    const m = cache[0];
+    if (cache.length !== 1 || m.depth !== raw.bitsPerChannel || m.left !== layer.left || m.top !== layer.top ||
+        m.right !== layer.right || m.bottom !== layer.bottom || m.channels.length < 5 ||
+        m.channels.slice(3, -1).some(Boolean)) throw Error('Unsupported filter cache geometry or mask');
+    for (let c = 0; c < 4; c++) {
+      const index = c === 3 ? m.channels.length - 1 : c;
+      const plane = original.data.filter((_, i) => i % 4 === c);
+      const values = plane instanceof Uint8ClampedArray ? new Uint8Array(plane.buffer) : plane;
+      m.channels[index] = { compressionMode: values instanceof Float32Array ? 3 : 2,
+        data: encode(values, false, original.width) };
+    }
+  }
+  const { width, height, data } = filterCache(layer, original, cache?.[0]);
   for (let c = 0; c < 4; c++) {
     const channel = raw.channels.find(ch => ch.id === (c === 3 ? -1 : c));
     const plane = data instanceof Float32Array ? new Float32Array(width * height) :
@@ -234,14 +271,26 @@ function updateCache(layer: Layer, image: PixelData) {
 function rebuild(input: Uint8Array, options: ChannelEditOptions, warnings: Set<string>, depth: number) {
   if (depth > 3 || !options.edits.length) throw Error('Invalid edit depth or empty edit list');
   const psb = options.psb ?? (input[5] === 2);
-  const doc = readPsd(input, { useRawData: true, skipThumbnail: true, skipCompositeImageData: true,
+  const doc = readPsd(input, { useRawData: true, skipThumbnail: true,
     totalMemoryLimit: 512 * 1024 * 1024 });
   const bits = doc.bitsPerChannel!, mode = doc.colorMode!;
-  if (!(mode === 3 && [8, 16, 32].includes(bits) || mode === 4 && [8, 16].includes(bits)) ||
-      doc.channels! > mode + 1 || doc.imageResources?.alphaChannelNames?.length)
+  if (!(mode === 3 && [8, 16, 32].includes(bits) || mode === 4 && [8, 16].includes(bits)))
     throw Error('Unsupported native color mode, bit depth or extra channels');
   if (!psb && (doc.width > 30000 || doc.height > 30000)) throw Error('Canvas requires PSB');
   pixels(doc.width, doc.height);
+  const extra = extraChannels(doc);
+  function editSpot(op: Extract<ChannelEdit, { spot: string }>) {
+    const values = extra.spot(op.spot);
+    const peak = bits === 16 ? 65535 : 255;
+    const data = values.map(v => peak - v);
+    runEdit(op.edit, { width: doc.width, height: doc.height, data });
+    for (let i = 0; i < values.length; i++) values[i] = peak - data[i];
+  }
+  if (!depth && psb === (input[5] === 2) && options.edits.every(op => 'spot' in op)) {
+    for (const op of options.edits) editSpot(op);
+    return { bytes: extra.replacePlates(input), image: undefined, bits };
+  }
+  delete doc.rawCompositeData;
   const layers: Layer[] = [];
   function visit(layer: Layer, level: number) {
     if (level > 32) throw Error('Excessive layer nesting');
@@ -255,10 +304,10 @@ function rebuild(input: Uint8Array, options: ChannelEditOptions, warnings: Set<s
       if (!converted) throw Error('Cannot preserve encoded channel table');
       layer.rawData = converted;
     }
-    for (const rect of [layer, layer.mask]) {
+    for (const rect of [layer, layer.mask, layer.realMask]) {
       if (rect && rect.right! > rect.left! && rect.bottom! > rect.top!) pixels(rect.right! - rect.left!, rect.bottom! - rect.top!);
     }
-    if (layer.adjustment || layer.effects || layer.realMask || layer.vectorMask || layer.mask?.userMaskFeather || layer.mask?.positionRelativeToLayer ||
+    if (layer.placedLayer?.filter?.enabled || layer.adjustment || layer.effects || layer.realMask || layer.vectorMask || layer.mask?.userMaskFeather || layer.mask?.positionRelativeToLayer ||
         !supportsBlend(layer.blendMode ?? 'normal'))
       warnings.add('Approximate merged preview for layer ' + (layer.name ?? layer.id));
     const placed = layer.placedLayer;
@@ -275,10 +324,11 @@ function rebuild(input: Uint8Array, options: ChannelEditOptions, warnings: Set<s
   doc.children?.forEach(l => visit(l, 0));
   const seen = new Set<string>();
   for (const op of options.edits) {
+    if ('spot' in op) { editSpot(op); continue; }
     const matches = layers.filter(l => l.id === op.layerId);
     if (!Number.isSafeInteger(op.layerId) || op.layerId <= 0 || matches.length !== 1) throw Error('Unknown or ambiguous layer ID ' + op.layerId);
     const layer = matches[0];
-    if ('channel' in op) { patch(layer, op); continue; }
+    if ('channel' in op) { patch(doc, layer, op); continue; }
     const id = layer.placedLayer?.id, link = doc.linkedFiles?.find(f => f.id === id);
     if (!id || !link?.data || link.linkedFile || seen.has(id) || mode !== 3)
       throw Error('Expected a unique embedded RGB PSD or PSB');
@@ -286,15 +336,35 @@ function rebuild(input: Uint8Array, options: ChannelEditOptions, warnings: Set<s
     const nested = rebuild(link.data, { edits: op.embedded, availableLinks: options.availableLinks }, warnings, depth + 1);
     if (!nested.image || nested.bits !== bits) throw Error('Embedded color mode or depth mismatch');
     link.data = nested.bytes;
-    for (const instance of layers) if (instance.placedLayer?.id === id) updateCache(instance, nested.image);
+    for (const instance of layers) if (instance.placedLayer?.id === id) updateCache(doc, instance, nested.image);
   }
-  const { image, inks } = composite(doc);
+  const image = composite(doc);
+  const { width, height, data, black } = image;
+  const max = bits === 32 ? 1 : bits === 16 ? 65535 : 255;
+  const transparent = data.some((v, i) => i % 4 === 3 && v !== max);
+  extra.syncAlpha(transparent);
   doc.imageData = image;
   let bytes = writePsdUint8Array(doc, { psb, generateThumbnail: false });
-  if (inks) bytes = setMerged(bytes, inks, mode, psb);
+  if (doc.userMask) bytes = alignGlobalMask(bytes, psb);
+  if (black || extra.planes.length) {
+    // Process channels are stored over white paper, then alpha, then plates.
+    const Type = bits === 16 ? Uint16Array : Uint8Array;
+    const colors = new Type(width * height * mode);
+    const alpha = transparent ? new Type(width * height) : undefined;
+    for (let i = 0; i < width * height; i++) {
+      const a = data[i * 4 + 3];
+      if (alpha) alpha[i] = a;
+      for (let c = 0; c < mode; c++) {
+        const v = c === 3 ? black![i * 4] : data[i * 4 + c];
+        const ink = Math.round((max - v) * a / max);
+        colors[i * mode + c] = black ? ink : max - ink;
+      }
+    }
+    bytes = setMerged(bytes, colors, mode, psb, alpha, extra.planes);
+  }
   const length = new DataView(input.buffer, input.byteOffset, input.byteLength).getUint32(26);
   if (length) bytes = replaceColorModeDataSection(bytes, input.subarray(26, 30 + length));
-  return { bytes, image, bits };
+  return { bytes, image: mode === 3 ? image : undefined, bits };
 }
 
 export function editPsdChannels(input: Uint8Array, options: ChannelEditOptions) {

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { precisionChecks } from './precision-checks.mjs';
 
@@ -23,6 +23,18 @@ for (const [stage, label] of [['before', '首次打开'], ['edited', '同步改�
 }
 for (const file of [first, second]) assert.equal(compare(file + '.edited.png', file + '.reopen.png').changed, 0);
 for (const file of ['Channel', 'Channel-reference', 'Blend-web']) live('color-live/' + file + '.ps-live.json');
+if (existsSync(join(root, 'Spot.psd'))) {
+  live('color-live/Spot.ps-live.json');
+  const { readPsd } = await import('ag-psd');
+  const { extraChannels } = await import('../packages/formats/psd/dist/extra-channels.js');
+  const spot = path => {
+    const doc = readPsd(readFileSync(join(root, path)), { skipThumbnail: true, useRawData: true });
+    assert.ok(doc.rawCompositeDataInfo.globalAlpha);
+    assert.equal(doc.channels, 6);
+    return extraChannels(doc).spot('Vermilion');
+  };
+  assert.deepEqual(spot('Spot.psd'), spot('color-live/Spot.ps-resaved.psd'));
+}
 const delta = compare('color-live/Channel-reference.ps-render.png', 'color-live/Channel.ps-render.png');
 assert.equal(delta.changed, 0);
 report.views.push({ category: 'Web 下载', title: 'RGB16 · 反转红通道', left: 'Node 输出', right: '浏览器下载',

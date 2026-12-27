@@ -1,0 +1,157 @@
+// With no arguments run deterministic controls. With a directory, also
+// process the independent, native Photoshop references from make-psd-advanced.
+import assert from 'node:assert/strict';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { readPsd, writePsdUint8Array, getLayerImageData, getLayerRealMaskImageData,
+  getFilterEffectsMaskImageData } from 'ag-psd';
+import { ensureReaderHooks } from '../packages/formats/psd/dist/importer.js';
+import { editPsdChannels, listPsdChannels } from '../packages/formats/psd/dist/index.js';
+import { encoded, mergedPlanes, setMerged } from '../packages/formats/psd/dist/icc-channels.js';
+import { filterCache } from '../packages/formats/psd/dist/smart-filter.js';
+ensureReaderHooks();
+const dir = process.argv[2];
+const read = b => readPsd(b, { useRawData: true, skipThumbnail: true });
+const load = name => readFileSync(join(dir, name + '.psd'));
+const save = (name, bytes) => {
+  if (dir) writeFileSync(join(dir, name + '.psd'), bytes, { flag: 'wx' });
+};
+function edit({ data }) {
+  const peak = data instanceof Uint16Array ? 65535 : 255;
+  for (let i = 0; i < data.length; i++) data[i] = peak - data[i];
+}
+function close(a, b, max = 0) {
+  assert.equal(a.length, b.length);
+  const index = a.findIndex((v, i) => !(Math.abs(v - b[i]) <= max));
+  assert.equal(index, -1, 'Sample ' + index + ' got ' + a[index] + ', expected ' + b[index]);
+}
+const width = 512, height = 256;
+function path(operation, points) {
+  return { open: false, operation, fillRule: 'non-zero', knots: points.map(p =>
+    ({ linked: false, points: p.length === 2 ? [...p, ...p, ...p] : p })) };
+}
+const box = (op, x, y, a, b) => path(op, [[x,y],[a,y],[a,b],[x,b]]);
+const vectorMask = { paths: [box('combine', 32,24,480,232),
+  path('subtract', [[156,60,194,60,232,60],[262,90,262,128,262,166],
+    [232,196,194,196,156,196],[126,166,126,128,126,90]]),
+  box('intersect', 64,0,512,216), box('exclude', 340,72,496,168)] };
+for (const bits of [8, 16]) {
+  const peak = bits === 16 ? 65535 : 255, Type = bits === 16 ? Uint16Array : Uint8ClampedArray;
+  const image = fn => {
+    const data = new Type(width * height * 4);
+    for (let i = 0; i < width * height; i++) {
+      const v = fn(i % width, Math.floor(i / width));
+      for (let c = 0; c < 4; c++) data[i * 4 + c] = Math.round(peak * v[c]);
+    }
+    return { width, height, data };
+  };
+  const gray = v => [v, v, v, 1];
+  const fg = image(() => [1,0.26,0.05,1]), bg = image(() => [0.05,0.1,0.18,1]);
+  function fixture(inverse) {
+    const ramp = x => (inverse ? width-1-x : x) / (width-1);
+    const real = image(x => gray(ramp(x)));
+    // Analytic circle is an independent approximation to the cubic hole.
+    const mask = image((x,y) => {
+      const area = x >= 64 && x < 480 && y >= 24 && y < 216 && Math.hypot(x+0.5-194,y+0.5-128) > 68;
+      const cut = x >= 340 && x < 496 && y >= 72 && y < 168;
+      return gray(area !== cut ? ramp(x) : 0);
+    });
+    return writePsdUint8Array({ width, height, bitsPerChannel: bits, children: [
+      { id: 1, name: 'Paper', imageData: bg },
+      { id: 2, name: 'Compound', imageData: fg, vectorMask,
+        mask: { fromVectorData: true, imageData: mask }, realMask: { imageData: real } }
+    ] });
+  }
+  const name = 'Vector' + bits;
+  const source = fixture(false), expected = fixture(true);
+  const planes = await listPsdChannels(source);
+  assert.equal(planes.filter(p => p.channel === 'mask').length, 1);
+  const edits = [{ layerId: 2, channel: 'mask', edit }];
+  const { bytes } = await editPsdChannels(source, { edits });
+  const layer = read(bytes).children[1];
+  close(getLayerRealMaskImageData(layer).data, getLayerRealMaskImageData(read(expected).children[1]).data);
+  assert.deepEqual(layer.vectorMask, read(source).children[1].vectorMask);
+  const preview = readPsd(bytes, { useImageData: true, skipLayerImageData: true }).imageData;
+  const red = (x,y) => preview.data[(width*y+x)*4]/peak;
+  assert.ok(red(100,128) > 0.78 && red(194,128) < 0.06 && red(345,128) < 0.06 && red(40,100) < 0.06);
+  save(name+'-source', source);
+  save(name+'-expected', expected);
+  save(name+'-edited', bytes);
+  save(name+'-preview', writePsdUint8Array({ width, height, bitsPerChannel: bits, imageData: preview,
+    children: [{ name: 'Merged', imageData: preview }] }));
+}
+console.log('Compound cubic vector and raster mask PSD8/16 passed');
+
+function planes(doc) {
+  return mergedPlanes(doc).map(channel => getLayerImageData({ left: 0, top: 0, right: doc.width, bottom: doc.height,
+    rawData: { colorMode: 3, bitsPerChannel: doc.bitsPerChannel, large: doc.rawCompositeDataInfo.large,
+      channels: [{ ...channel, id: 0 }] } }).data.filter((_, i) => i % 4 === 0));
+}
+for (const bits of [8, 16]) {
+  const Type = bits === 16 ? Uint16Array : Uint8Array, max = bits === 16 ? 65535 : 255;
+  const inks = new Type(32).fill(12);
+  const rawData = encoded({ bitsPerChannel: bits, large: false, colorMode: 4, channels: [] }, inks, 4);
+  const name = 'Vermilion';
+  const bytes = writePsdUint8Array({ width: 4, height: 2, bitsPerChannel: bits, colorMode: 4,
+    userMask: { colorSpace: { r: 255, g: 0, b: 0 }, opacity: 0.5 },
+    imageResources: { alphaChannelNames: [name, 'Saved'], alphaIdentifiers: [4,5],
+      alphaChannelDisplayInfo: [{ kind: 'spot', opacity: 0.85, color: { r: 245, g: 80, b: 10 } },
+        { kind: 'selected', opacity: 1, color: { r: 0, g: 0, b: 0 } }] },
+    children: [{ id: 2, opacity: 0.5, left: 0, top: 0, right: 4, bottom: 2, rawData }] });
+  const spot = Type.from([0,1,2,3,4,5,6,max]), saved = new Type(8).fill(73);
+  const source = setMerged(bytes, inks, 4, false, undefined, [spot,saved]);
+  const op = (await listPsdChannels(source)).find(p => p.channel === 'spot');
+  assert.equal(op.spot, name);
+  const spotOnly = (await editPsdChannels(source, { edits: [{ ...op, edit }] })).bytes;
+  close(spotOnly.subarray(0, source.length - saved.byteLength * 2), source.subarray(0, source.length - saved.byteLength * 2));
+  close(planes(read(spotOnly))[4], spot.map(v => max-v));
+  for (const psb of [true,false]) {
+    const d = read((await editPsdChannels(source, { psb, edits: [{ ...op, edit }, { layerId: 2, channel: 'cyan', edit }] })).bytes);
+    assert.equal(d.channels, 7);
+    assert.equal(d.rawCompositeDataInfo.globalAlpha, true);
+    const channels = planes(d);
+    close(channels[4], new Type(8).fill(Math.round(max*128/255)));
+    close(channels[5], spot.map(v => max-v));
+    close(channels[6], saved);
+    assert.equal(d.imageResources.alphaChannelNames[1], name);
+    assert.equal(d.imageResources.alphaChannelDisplayInfo[1].kind, 'spot');
+  }
+  await assert.rejects(editPsdChannels(source, { edits: [{ channel: 'spot', spot: 'Saved', edit }] }), /spot/);
+}
+const sample = { width: 3, height: 1, data: Uint16Array.from([0,0,0,65535,65535,0,0,65535,0,0,0,65535]) };
+function filter(type) {
+  return filterCache({ placedLayer: { filter: { enabled: true, list: [
+    { type, opacity: 1, enabled: true, blendMode: 'normal', filter: { radius: { units: 'Pixels', value: 1 } } }
+  ] } } }, sample).data;
+}
+assert.equal(filter('invert')[0], 65535);
+assert.equal(filter('box blur')[4], 21845);
+assert.ok(filter('gaussian blur')[4] > 21845);
+assert.throws(() => filter('motion blur'), /Unsupported/);
+console.log('Smart filters, transparency, named spot and saved selection PSD/PSB passed');
+if (dir) {
+  for (const name of ['CMYK8','CMYK16','Filter']) {
+    const source = load(name+'-source'), target = read(load(name+'-expected'));
+    const edits = name === 'Filter' ? [{ layerId: 8, embedded: [{ layerId: 23, channel: 'red', edit }] }] :
+      [{ layerId: 2, channel: 'cyan', edit }, { channel: 'spot', spot: 'Vermilion', edit }];
+    const { bytes } = await editPsdChannels(source, { edits });
+    const result = read(bytes), ref = planes(target);
+    if (name !== 'Filter') {
+      const spotOnly = read((await editPsdChannels(source, { edits: [edits[1]] })).bytes);
+      const original = planes(read(source));
+      planes(spotOnly).forEach((a, i) => close(a, i === 5 ? ref[i] : original[i]));
+    }
+    assert.equal(result.channels, target.channels);
+    const max = name === 'Filter' ? 12 : name === 'CMYK8' ? 1 : 2;
+    planes(result).forEach((a, i) => close(a, ref[i], i === 5 ? 0 : max));
+    if (name === 'Filter') {
+      assert.deepEqual(result.children[1].placedLayer.filter, target.children[1].placedLayer.filter);
+      close(getFilterEffectsMaskImageData(result.filterEffectsMasks[0]).data,
+        getFilterEffectsMaskImageData(target.filterEffectsMasks[0]).data, 1);
+    } else {
+      assert.deepEqual(result.imageResources.alphaChannelDisplayInfo, target.imageResources.alphaChannelDisplayInfo);
+      assert.deepEqual(result.imageResources.alphaIdentifiers, target.imageResources.alphaIdentifiers);
+    }
+    save(name+'-edited', bytes);
+  }
+}

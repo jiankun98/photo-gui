@@ -3,7 +3,8 @@
  * resources / color mode data and a composite computed from exported layers.
  */
 
-import { getLayerImageData, getLayerMaskImageData, readPsd, type Layer } from 'ag-psd';
+import { getLayerImageData, getLayerMaskImageData, getLayerRealMaskImageData, readPsd, type Layer } from 'ag-psd';
+import { vectorCoverage } from './vector-coverage.js';
 import type { UddDocument } from '@canvas-gui/document';
 import { collectPsdLayerState, type PsdNativeOrigin } from './native-origin.js';
 
@@ -231,8 +232,7 @@ type Coverage = (x: number, y: number) => number;
 
 // Four sliding box passes approximate the Gaussian at large radii. Use
 // clamped edge samples, including when the radius exceeds an entire row.
-function wideFeather(sample: Coverage, width: number, height: number, sigma: number): Coverage {
-  const radius = Math.max(1, Math.round((Math.sqrt(1 + 3 * sigma * sigma) - 1) / 2));
+export function boxFilter(sample: Coverage, width: number, height: number, radius: number, passes = 1): Coverage {
   const size = width * height, a = new Float32Array(size), b = new Float32Array(size);
   for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) a[y * width + x] = sample(x, y);
   function blur(src: Float32Array, dst: Float32Array, lines: number, length: number, step: number, stride: number) {
@@ -247,7 +247,7 @@ function wideFeather(sample: Coverage, width: number, height: number, sigma: num
       }
     }
   }
-  for (let pass = 0; pass < 4; pass++) {
+  for (let pass = 0; pass < passes; pass++) {
     blur(a, b, height, width, 1, width);
     blur(b, a, width, height, width, 1);
   }
@@ -256,11 +256,12 @@ function wideFeather(sample: Coverage, width: number, height: number, sigma: num
 
 // Separable Gaussian for small raster feathers. Clamp at canvas edges, use
 // the mask default outside its own bounds and apply density after filtering.
-function feather(sample: Coverage, width: number, height: number, sigma: number): Coverage {
-  const radius = Math.ceil(2.5 * sigma);
+export function feather(sample: Coverage, width: number, height: number, sigma: number, extent = 2.5): Coverage {
+  const radius = Math.ceil(extent * sigma);
   const size = width * height;
   if (!Number.isFinite(radius) || size > 16000000 || sigma > 30000) return sample;
-  if (size * (2 * radius + 1) > 128000000 || radius > 512) return wideFeather(sample, width, height, sigma);
+  if (size * (2 * radius + 1) > 128000000 || radius > 512)
+    return boxFilter(sample, width, height, Math.max(1, Math.round((Math.sqrt(1 + 3 * sigma * sigma) - 1) / 2)), 4);
   const weights = Float64Array.from({ length: radius * 2 + 1 }, (_, i) =>
     Math.exp(-0.5 * ((i - radius) / sigma) ** 2));
   const total = weights.reduce((a, b) => a + b);
@@ -280,12 +281,21 @@ function feather(sample: Coverage, width: number, height: number, sigma: number)
   };
 }
 
-function coverage(layer: Layer, dst: RgbaBuf): Coverage | undefined {
-  const mask = layer.mask;
-  if (!mask || mask.disabled) return;
-  const image = layer.rawData ? getLayerMaskImageData(layer) : mask.imageData;
+export function coverage(layer: Layer, dst: { width: number; height: number }): Coverage | undefined {
+  const params = layer.mask;
+  const mask = layer.realMask ?? (params?.fromVectorData && layer.vectorMask ? undefined : params);
+  let vector: Coverage | undefined;
+  if (layer.vectorMask && !layer.vectorMask.disable) {
+    const v = vectorCoverage(layer.vectorMask, dst.width, dst.height);
+    const radius = params?.vectorMaskFeather ?? 0, density = params?.vectorMaskDensity ?? 1;
+    const soft = radius > 0 ? feather(v, dst.width, dst.height, radius) : v;
+    vector = (x, y) => 1 - density * (1 - soft(x, y));
+  }
+  if (!mask || mask.disabled) return vector;
+  const image = !layer.rawData ? mask.imageData :
+    layer.realMask ? getLayerRealMaskImageData(layer) : getLayerMaskImageData(layer);
   const peak = image?.data instanceof Float32Array ? 1 : image?.data instanceof Uint16Array ? 65535 : 255;
-  const density = mask.userMaskDensity ?? 1;
+  const density = params?.userMaskDensity ?? 1;
   const background = (mask.defaultColor ?? 0) / 255;
   const sample: Coverage = (x, y) => {
     x -= mask.left ?? 0;
@@ -294,9 +304,9 @@ function coverage(layer: Layer, dst: RgbaBuf): Coverage | undefined {
       ? image.data[(y * image.width + x) * 4] / peak : background;
     return Math.max(0, Math.min(1, v));
   };
-  const sigma = mask.userMaskFeather ?? 0;
+  const sigma = params?.userMaskFeather ?? 0;
   const filtered = sigma > 0 ? feather(sample, dst.width, dst.height, sigma) : sample;
-  return (x, y) => 1 - density * (1 - filtered(x, y));
+  return (x, y) => (1 - density * (1 - filtered(x, y))) * (vector ? vector(x, y) : 1);
 }
 
 function buffer(dst: RgbaBuf): RgbaBuf {
@@ -341,7 +351,7 @@ function paintList(dst: RgbaBuf, layers: Layer[], lockAlpha = false): void {
       let end = i + 1;
       while (layers[end]?.clipping) end++;
       const stack = buffer(dst);
-      paintList(stack, [{ ...layer, opacity: 1, mask: undefined, blendMode: 'normal' }]);
+      paintList(stack, [{ ...layer, opacity: 1, mask: undefined, realMask: undefined, vectorMask: undefined, blendMode: 'normal' }]);
       paintList(stack, layers.slice(i + 1, end), true);
       compositeOver(dst, stack, 0, 0, opacity, blend, mask);
       i = end - 1;
