@@ -355,6 +355,7 @@ function parseVectorStroke(layer: Layer): UddStroke | undefined {
     color,
     width,
     position: alignment,
+    ...(stroke.lineDashSet?.length ? { dash: stroke.lineDashSet.map(item => item.value) } : {}),
     ...(stroke.opacity !== undefined ? { opacity: clamp01(stroke.opacity) } : {})
   };
 }
@@ -801,7 +802,10 @@ async function convertLayer(
   const effects = parseEffectsFromPsd(remainingEffects, id, rawRef, ctx.degraded, ctx.unsupported);
   let fills: UddFill[] = [];
   const strokes: UddStroke[] = [];
-  const vectorFill = parseVectorFill(layer.vectorFill);
+  // A stroke-only path still carries a fill descriptor. Keep the old fill fallback for
+  // legacy shapes without paths, where the descriptor is the only interior information.
+  const outlineOnly = layer.vectorMask?.paths.length && layer.vectorStroke?.fillEnabled === false;
+  const vectorFill = outlineOnly ? undefined : parseVectorFill(layer.vectorFill);
   if (vectorFill) fills.push(vectorFill);
   const vectorStroke = parseVectorStroke(layer);
   if (vectorStroke) strokes.push(vectorStroke);

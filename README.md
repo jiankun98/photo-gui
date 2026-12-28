@@ -46,18 +46,18 @@ pnpm cg convert --input ./input.psd --to figma --output ./output/poster.figma.js
 
 支持 PSD/PSB、Sketch、Figma 桥接 JSON 和 `.cgpkg` 之间的转换。Figma JSON 可通过 `packages/formats/figma/plugin/manifest.json` 对应的开发插件导入或导出。原生 `.fig` 文件不受支持。
 
-复杂效果和字体可能影响显示，请查看转换报告中的 `warnings`、`unsupported` 和 `degraded`。从 `.cgpkg` 转出时可使用 `--rasterize` 处理复杂节点，并为 PSD 生成文字预览。配合 `--rasterize-text` 可输出分层位图文字，文字随后无法作为文本编辑。保留文字属性时，编辑可能需要安装原字体。
-
-Canvas 节点需要执行包内脚本，默认跳过并记录在 `unsupported`。确认来源可信后可加上 `--execute-canvas-scripts`，将 Canvas 内容渲染为位图层，同时保留文字可编辑性。
+CLI 将可信的 `.cgpkg` 转为 PSD 时，默认使用 Chromium、Chrome 或 Edge 渲染 SVG、Canvas 和复杂 CSS，并为可编辑文字生成像素预览。省略 `--output` 会在输入文件旁写入同名 PSD。
 
 ```bash
-pnpm cg convert --input ./poster.cgpkg --to psd --output ./poster.psd --rasterize --execute-canvas-scripts --report ./report.json
+pnpm cg convert --input ./poster.cgpkg --to psd
 ```
+
+**默认会执行包内 Canvas 脚本。** 对来源不明的文件，加 `--no-execute-canvas-scripts` 跳过 Canvas，仍渲染 SVG 和文字预览。加 `--no-rasterize` 可关闭全部自动渲染，无需浏览器。请检查报告中的 `unsupported`、`degraded` 和 `warnings`，确认没有遗漏必要图层。其他目标格式仍需显式开启 `--rasterize`，执行 Canvas 还需 `--execute-canvas-scripts`。
 
 PSD/PSB 导出默认从字体资产为可编辑文字生成 Txt2 版本 13，可省略 `--generate-txt2`。支持横排点文字、显式换行（含空行）、左中右与 justify 对齐、常用符号、下划线、删除线、字符串行高（`'24px'`/`'1.4'`/`'120%'` 等），字体资产按 PostScript 名/字重消歧。文档未附字体二进制时，CLI 与 MCP 默认从本机已安装字体读取文件字节补齐 Txt2（CLI 可用 `--no-system-fonts` 关闭；SDK 可传 `resolveFontBytes`）。要使用原来的导出方式，加 `--no-generate-txt2`。在 SDK 的 `convertDesign`、`exportDesign`、`exportPsd` 或 MCP 的 `cg_convert` 中，传入 `generateTextLayout: false` 即可关闭。关闭后文字仍可编辑。
 
 注意 Photoshop 打开 PSD 依赖文字层自带的像素缓存显示文字：若导出时未附带文字预览（`degraded` 含 `text.raster-preview`），虽然文字 0 警告且可编辑，但首次打开需触发一次文字编辑/重排才显示文字像素。从 `.cgpkg` 转出时：
-- 加 **`--text-previews`** 只给可编辑文字附带位图预览（不栅格化 SVG/Canvas/复杂 CSS 节点），打开即见字且文字仍可编辑；
+- CLI 默认生成文字预览。若只需文字预览，使用 `--no-rasterize --text-previews`。若希望文字也转成像素图层，使用 `--rasterize-text`，文字将无法作为文本编辑。
 - 加 **`--font-package [目录]`** 同时生成配套字体交付目录（`fonts/` 字体文件、`fonts-map.json` 映射清单、`安装说明.md`），自动优先用本机同 PostScript 名的完整字体生成 Txt2 并同源打包，保证交付字体的字形编号与 Txt2 一致。MCP `cg_convert` 对应参数为 `textPreviews`、`fontPackage`/`fontPackageDir`。
 - 智能体交付规范详见根目录 [`psd字体与导出规则.md`](./psd字体与导出规则.md)。
 

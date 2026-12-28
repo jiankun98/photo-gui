@@ -32,7 +32,7 @@ import {
   type UddTextStroke,
   type UddUnsupportedFeature
 } from '@canvas-gui/document';
-import { toCssPropertyName, type Frame, type SceneNode, type StyleMap } from '@canvas-gui/core/schema';
+import { flattenNodes, toCssPropertyName, type Frame, type SceneNode, type StyleMap } from '@canvas-gui/core/schema';
 
 const STAGE = 'format.cgpkg.import';
 
@@ -513,11 +513,40 @@ function strokeFromStyle(style: StyleMap): UddStroke | undefined {
 function radiusFromStyle(value: unknown): number | [number, number, number, number] | undefined {
   if (typeof value === 'number') return value >= 0 ? value : undefined;
   if (typeof value !== 'string') return undefined;
-  const parts = value.trim().split(/\s+/).map(parsePx);
+  const parts = value.trim().split(/\s+/).map(part => part === '0' ? 0 : parsePx(part));
   if (parts.length < 1 || parts.length > 4 || parts.some((part) => part === undefined || part < 0)) return undefined;
   const [a, b = a, c = a, d = b] = parts as number[];
   if (parts.length === 1) return a;
   return [a!, b!, c!, d!];
+}
+
+const borderKeys = ['border', 'borderWidth', 'borderStyle', 'borderColor', 'borderRadius'];
+
+/** The CSS border surrounds the text box. WebkitTextStroke still applies to the glyphs. */
+function textBoxBorder(style: StyleMap) {
+  const keys = Object.keys(style).filter(key => /^border(?:[A-Z]|$)/.test(key));
+  if (!keys.some(key => !key.endsWith('Radius'))) return;
+  if (keys.some(key => !borderKeys.includes(key))) return 'complex';
+  const shorthand = String(style.border ?? '').trim();
+  const kind = String(style.borderStyle ?? shorthand.match(/\b(solid|dashed|dotted|none|hidden)\b/i)?.[1] ?? '').toLowerCase();
+  if (kind === 'none' || kind === 'hidden' || /^(0|0px)$/.test(shorthand) ||
+      style.borderWidth === '0' || parsePx(style.borderWidth) === 0) return 'none';
+  const parts = shorthand.replace(/\b(solid|dashed|dotted)\b/i, '').trim();
+  const width = parts.match(/(?:^|\s)(\d*\.?\d+px|0)(?=\s|$)/i)?.[1];
+  if (style.borderWidth === undefined && (width === '0' || parsePx(width) === 0)) return 'none';
+  const color = String(style.borderColor ?? ((width ? parts.replace(width, '') : parts).trim() || 'currentColor'));
+  const stroke = strokeFromStyle({
+    borderWidth: style.borderWidth ?? width ?? '3px',
+    borderStyle: kind,
+    borderColor: color.toLowerCase() === 'currentcolor' ? style.color ?? '#000000' : color
+  });
+  const radius = radiusFromStyle(style.borderRadius);
+  if (!stroke || (style.borderRadius !== undefined && radius === undefined)) return 'complex';
+  // Chromium uses shorter segments for thicker dashed borders. A zero-length dash
+  // with round caps produces a dot with the same diameter as the stroke width.
+  if (kind === 'dashed' && stroke.width >= 3) stroke.dash = [1.5 * stroke.width, 1.5 * stroke.width];
+  if (kind === 'dotted') stroke.dash = [0, 2 * stroke.width];
+  return { stroke, radius };
 }
 
 function parsePx(value: unknown): number | undefined {
@@ -596,6 +625,13 @@ export async function importSceneToUdd(
   const degraded: UddDegradationRecord[] = [];
   const warnings: CgErrorShape[] = [];
   const imageAssets = new Map<string, UddImageAsset>();
+  const ids = new Set(flattenNodes(scene.root).map(node => safeId(node.id)));
+  function uniqueId(base: string) {
+    let id = base;
+    for (let i = 2; ids.has(id); i++) id = base + '-' + i;
+    ids.add(id);
+    return id;
+  }
   const fontAssets = new Map<string, UddFontAsset>();
   /** 字体 id → 真实族名，供文本层引用。 */
   const resolvedFontNames = new Map<string, { family: string; weight?: number }>();
@@ -830,7 +866,8 @@ export async function importSceneToUdd(
       }
       const gradient = parseTextGradientFill(style);
       const strokeResult = parseTextStrokeStyle(style);
-      const unsupported = unsupportedTextStyleReason(style, {
+      const border = textBoxBorder(style);
+      const unsupported = border === 'complex' ? 'text-border' : unsupportedTextStyleReason(style, {
         gradient: Boolean(gradient),
         shadowsValid: textShadow.valid,
         filterUnsupported: filterShadows.unsupported,
@@ -859,6 +896,7 @@ export async function importSceneToUdd(
         supported.push('WebkitTextFillColor');
       }
       if (strokeResult.valid) supported.push('WebkitTextStroke', 'WebkitTextStrokeWidth', 'WebkitTextStrokeColor', 'textStroke');
+      if (border && border !== 'complex') supported.push(...borderKeys);
       if (unsupported !== 'writing-mode') supported.push('writingMode');
       recordIgnoredStyles(supported);
       const font = fontFamilyOf(node, contents, resolvedFontNames);
@@ -896,26 +934,42 @@ export async function importSceneToUdd(
           nodeId: node.id
         });
       }
+      const box = typeof border === 'object' ? border : undefined;
+      const inset = box?.stroke.width ?? 0;
+      // The compiler uses border-box. Inset both the editable baseline and its pixel cache.
+      const textFrame = box ? { x: frame.x + inset, y: frame.y + inset,
+        width: Math.max(1, frame.width - 2 * inset), height: Math.max(1, frame.height - 2 * inset) } : frame;
+      const previewStyle = textPreviewStyle(style, typeof runStyle.color === 'string' ? runStyle.color : undefined);
+      if (box) for (const key of borderKeys) delete previewStyle[key];
       const preview = options.textPreviews && (options.textPreviewRasterizer ?? options.rasterize)
         ? await registerRaster(
-            { ...node, style: textPreviewStyle(style, typeof runStyle.color === 'string' ? runStyle.color : undefined) },
-            frame,
+            { ...node, style: previewStyle },
+            textFrame,
             'text-preview',
             0,
             true
           )
         : undefined;
       const runs = [{ text, style: runStyle }];
-      return {
-        ...common,
+      const textNode: UddNode = {
+        ...common, frame: textFrame,
         ...(textEffects.length > 0 ? { effects: textEffects } : {}),
         kind: 'text',
         text: {
           runs,
           ...(preview?.kind === 'image' ? { preview: { assetId: preview.image.assetId, frame: preview.frame,
-            signature: textPreviewSignature(runs, frame, node.rotation) } } : {})
+            signature: textPreviewSignature(runs, textFrame, node.rotation) } } : {})
         }
       };
+      if (!box) return textNode;
+      // Keep opacity and blending on the group only. Both children rotate about the same center.
+      const child = { ...common, opacity: 1, visible: true, locked: false, blendMode: 'normal' as const };
+      const borderId = uniqueId(common.id + '-border');
+      const borderName = common.name + ' Border';
+      const outline: UddNode = { ...child, id: borderId, name: borderName, kind: 'shape',
+        shape: { type: 'rectangle' }, cornerRadius: box.radius, strokes: [{ ...box.stroke, position: 'inside' }] };
+      return { ...common, id: uniqueId(common.id + '-group'), kind: 'group', transform: undefined,
+        children: [outline, { ...textNode, ...child, frame: textFrame }] };
     }
 
     if (node.type === 'image') {

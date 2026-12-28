@@ -884,7 +884,7 @@ describe('format conversion via UDD', () => {
 describe('.cgpkg -> design formats', () => {
   const FONT_BYTES = new Uint8Array([0, 1, 2, 3]);
   const DECO_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 90"><circle cx="60" cy="45" r="20" fill="#ff3366"/></svg>';
-  function cgpkgFixture(withShadow = false): Uint8Array {
+  function cgpkgFixture(withShadow = false, textStyle: Record<string, string | number> = {}): Uint8Array {
     const scene = {
       format: 'canvas-gui.scene',
       schemaVersion: 1,
@@ -910,7 +910,7 @@ describe('.cgpkg -> design formats', () => {
             frame: { x: 12, y: 14, width: 56, height: 20 },
             fontAsset: 'font-1',
             text: 'Hello',
-            style: { color: '#ffffff', fontSize: 14, fontWeight: 700, textAlign: 'center' }
+            style: { color: '#ffffff', fontSize: 14, fontWeight: 700, textAlign: 'center', ...textStyle }
           },
           {
             id: 'deco',
@@ -974,6 +974,61 @@ describe('.cgpkg -> design formats', () => {
     expect(kinds).toContain('text');
     // 矩形现在带真实矢量轮廓，回读为 vector（不再是退化的 shape）。
     expect(kinds).toContain('vector');
+  });
+
+  it('keeps a text box border independent from editable glyphs, their stroke and preview', async () => {
+    const bytes = cgpkgFixture(false, { border: '2px solid rgba(12, 120, 234, 0.5)', WebkitTextStroke: '1px #112233' });
+    const requests: unknown[] = [];
+    const result = await convertDesign(bytes, { to: 'psd', textPreviews: true,
+      textPreviewRasterizer: async ({ node, frame, width, height }) => {
+        requests.push({ border: node.style?.border, frame });
+        return encodePngRgba(width, height, new Uint8Array(width * height * 4).fill(255));
+      } });
+    expect(result.errors).toEqual([]);
+    expect(requests).toEqual([{ border: undefined, frame: { x: 14, y: 16, width: 52, height: 16 } }]);
+    expect(result.data!.degraded.some(d => d.feature === 'css.properties' && d.nodeId === 'title')).toBe(false);
+    const imported = await importPsd(result.data!.bytes);
+    expect(imported.errors).toEqual([]);
+    const outline = collectNodes(imported.data!.document).find(n => n.name === 'Title Border');
+    expect(outline?.fills).toBeUndefined();
+    expect(outline?.strokes).toMatchObject([{ width: 2, position: 'inside' }]);
+    const psd = readPsd(result.data!.bytes, { useImageData: true, skipCompositeImageData: true });
+    const [box, text] = psd.children!.find(layer => layer.name === 'Title')!.children!;
+    expect(text!.text?.text).toBe('Hello');
+    expect(text!.effects?.stroke?.[0].size?.value).toBe(1);
+    expect(text!.imageData?.width).toBe(52);
+    expect(box!.opacity).toBeCloseTo(0.5, 2);
+    expect(box!.vectorStroke).toMatchObject({ strokeEnabled: true, fillEnabled: false, lineAlignment: 'inside',
+      content: { color: { r: 12, g: 120, b: 234 } } });
+    expect(box!.vectorMask!.paths[0].knots.length).toBe(4);
+    const pixels = box!.imageData!;
+    expect(pixels.data[3]).toBe(255);
+    expect(pixels.data[(pixels.width * 10 + 20) * 4 + 3]).toBe(0);
+  });
+
+  it.each(['solid', 'dashed', 'dotted'])('preserves rounded %s borders from CSS longhands', async style => {
+    const result = await convertDesign(cgpkgFixture(false, {
+      'border-style': style, 'border-width': 2, 'border-color': '#fff', 'border-radius': '5px'
+    }), { to: 'psd' });
+    expect(result.errors).toEqual([]);
+    const psd = readPsd(result.data!.bytes, { skipLayerImageData: true, skipCompositeImageData: true });
+    const border = psd.children!.find(l => l.name === 'Title')!.children![0]!;
+    expect(border.vectorMask!.paths[0].knots.length).toBe(8);
+    expect(border.vectorStroke?.lineWidth?.value).toBe(2);
+    expect(border.vectorStroke?.lineDashSet?.length).toBe(style === 'solid' ? 0 : 2);
+    if (style === 'dotted') expect(border.vectorStroke?.lineCapType).toBe('round');
+  });
+
+  it('leaves disabled borders alone and reports raster fallback for asymmetric borders', async () => {
+    const plain = await convertDesign(cgpkgFixture(false, { border: 'none' }), { to: 'psd' });
+    expect(collectNodes(plain.data!.document).find(n => n.id === 'title')?.kind).toBe('text');
+    expect(plain.data!.degraded.some(d => d.nodeId === 'title' && d.feature === 'css.properties')).toBe(false);
+    const asymmetric = await convertDesign(cgpkgFixture(false, { borderLeft: '3px solid red' }), {
+      to: 'psd', rasterize: async ({ width, height }) => encodePngRgba(width, height, new Uint8Array(width * height * 4))
+    });
+    expect(asymmetric.data!.degraded).toContainEqual(expect.objectContaining({
+      feature: 'scene.text', strategy: 'rasterize', nodeId: 'title', message: expect.stringContaining('text-border')
+    }));
   });
 
   it('rasterizes SVG nodes when a rasterizer is supplied', async () => {

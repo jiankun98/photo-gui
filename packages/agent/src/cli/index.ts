@@ -12,8 +12,7 @@ import { spawn } from 'node:child_process';
 import { Command } from 'commander';
 import { sha256OfBytes, toErrorShape } from '@canvas-gui/core/schema';
 import { convertDesign, detectDesignFormat, type SceneRasterizer } from '@canvas-gui/formats-convert';
-import { unpackPackage } from '@canvas-gui/core/package/browser';
-import { createCgpkgNodeRasterizer, createNodePackagePreviewRenderer, createNodeRasterizer, resolveChromium } from './node-rasterizer.js';
+import { createCgpkgNodeRasterizer, createNodePackagePreviewRenderer, resolveChromium } from './node-rasterizer.js';
 import { unpackPackageFile } from '@canvas-gui/core/package';
 import { createSystemFontResolver } from './system-fonts.js';
 import { writeFontPackage } from './font-package.js';
@@ -444,15 +443,17 @@ export function createProgram(io: CliIo = defaultIo): Command {
     .command('convert')
     .description('convert PSD/PSB, Sketch and Figma bridge JSON via UDD with a structured degradation report')
     .requiredOption('--input <file>', 'input .psd/.psb/.sketch/.figma.json/.cgpkg file')
-    .option('--rasterize', 'rasterize SVG/Canvas/complex-CSS nodes when converting .cgpkg (requires Chromium)')
-    .option('--execute-canvas-scripts', 'allow running .cgpkg Canvas node scripts while rasterizing (untrusted files: keep off)')
+    .option('--rasterize', 'render .cgpkg SVG, Canvas and complex CSS as pixel layers (default for PSD, needs Chromium)')
+    .option('--no-rasterize', 'skip node rendering and automatic text previews')
+    .option('--execute-canvas-scripts', 'run Canvas scripts while rendering (default for .cgpkg to PSD, trusted files only)')
+    .option('--no-execute-canvas-scripts', 'skip Canvas scripts for untrusted packages and report omitted Canvas layers')
     .option('--rasterize-text', 'rasterize text layers too, so the file displays correctly without installing fonts (text becomes non-editable)')
     .option('--generate-txt2', 'generate Txt2 for editable PSD text from font files (default)')
     .option('--no-generate-txt2', 'skip PSD Txt2 generation and keep the original text export path')
     .option('--preserve-color-mode', 'preserve original PSD bit depth and color mode on rebuild (default)')
     .option('--no-preserve-color-mode', 'rebuild PSD as 8-bit RGB even if source used another mode or bit depth')
     .option('--no-system-fonts', 'do not look up missing font files from installed system fonts for PSD Txt2')
-    .option('--text-previews', 'render bitmap previews for editable PSD text from .cgpkg (needs Chromium/Edge); text stays editable and visible immediately on open')
+    .option('--text-previews', 'render editable PSD text previews (automatic with rasterization, use with --no-rasterize for text only)')
     .option('--font-package [dir]', 'also write a companion font folder (fonts/, fonts-map.json, 安装说明.md) with binaries matching Txt2; default <output>.fonts beside PSD')
     .requiredOption('--to <format>', 'output format: psd | sketch | figma | cgpkg')
     .option('--output <file>', 'output file path (default: sibling with target extension)')
@@ -495,6 +496,14 @@ export function createProgram(io: CliIo = defaultIo): Command {
         }
         const bytes = new Uint8Array(await fs.readFile(input));
         const inputName = path.basename(input);
+        const isPackage = inputName.toLowerCase().endsWith('.cgpkg');
+        const packageToPsd = isPackage && to === 'psd';
+        const renderNodes = isPackage && (options.rasterize ?? packageToPsd);
+        if (isPackage && options.rasterize === false && (options.rasterizeText || options.executeCanvasScripts)) {
+          process.exitCode = fail(io, { code: 'RASTERIZE_REQUIRED',
+            message: '--rasterize-text and --execute-canvas-scripts require node rendering. Enable --rasterize.', stage: 'cli' });
+          return;
+        }
         const stem = inputName.replace(/\.figma\.json$/i, '').replace(/\.[^.]+$/, '');
         const defaultOutputName = to === 'figma' ? `${stem}.figma.json` : `${stem}.${to}`;
         const output = options.output
@@ -511,40 +520,17 @@ export function createProgram(io: CliIo = defaultIo): Command {
             return;
           }
         }
-        if (options.rasterize && inputName.toLowerCase().endsWith('.cgpkg')) {
-          const executablePath = await resolveChromium();
-          if (!executablePath) {
-            process.exitCode = fail(io, {
-              code: 'RASTERIZE_NO_CHROMIUM',
-              message: '--rasterize needs a Chromium/Chrome/Edge executable',
-              stage: 'cli',
-              suggestion: 'Set CG_CHROMIUM_EXECUTABLE or install Chrome/Edge'
-            });
-            return;
-          }
-          const unpacked = unpackPackage(bytes);
-          if (!unpacked.ok || !unpacked.data) {
-            process.exitCode = fail(io, unpacked.errors[0] ?? { code: 'CGPKG_UNPACK_FAILED', message: 'Cannot unpack .cgpkg', stage: 'cli' });
-            return;
-          }
-          rasterize = createNodeRasterizer({
-            contents: unpacked.data,
-            executablePath,
-            executeCanvasScripts: options.executeCanvasScripts === true
-          });
-        }
         let textPreviewRasterizer: SceneRasterizer | undefined;
-        if (useTextPreviews) {
-          if (rasterize) {
-            textPreviewRasterizer = rasterize;
-          } else {
-            const built = await createCgpkgNodeRasterizer(bytes);
-            if (!built.ok) {
-              process.exitCode = fail(io, { code: built.error.code, message: built.error.message, stage: 'cli', suggestion: 'Set CG_CHROMIUM_EXECUTABLE or install Chrome/Edge' });
-              return;
-            }
-            textPreviewRasterizer = built.rasterizer;
+        if (renderNodes || useTextPreviews) {
+          const built = await createCgpkgNodeRasterizer(bytes, {
+            executeCanvasScripts: renderNodes && (options.executeCanvasScripts ?? packageToPsd)
+          });
+          if (!built.ok) {
+            process.exitCode = fail(io, { ...built.error, stage: 'cli' });
+            return;
           }
+          if (renderNodes) rasterize = built.rasterizer;
+          else textPreviewRasterizer = built.rasterizer;
         }
         const systemFontResolver = to === 'psd' && options.systemFonts !== false ? createSystemFontResolver() : undefined;
         const usedFonts = new Map<string, { name: string; bytes: Uint8Array; origin: 'document' | 'resolved' }>();

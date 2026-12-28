@@ -15,11 +15,11 @@
 
 **背景**：Photoshop 打开 PSD 时使用各文字层自带的像素通道显示，不会自动按 Txt2/TySh 光栅化。若导出时文字层没有预览位图，像素框是 `0×0`，会出现“0 警告但画面上看不到字，需手动点一下文字”的情况。
 
-**规则**：从 `.cgpkg` 导出可编辑 PSD 用于交付时，默认建议开启 `textPreviews`（只给文字渲染预览位图，不栅格化 SVG/Canvas/复杂 CSS 节点）：
+从 `.cgpkg` 导出 PSD 时，CLI 默认生成文字预览，同时渲染 SVG、复杂 CSS 并执行 Canvas 脚本。仅对可信包使用默认命令。来源不明时加 `--no-execute-canvas-scripts` 跳过 Canvas。只需要文字预览时加 `--no-rasterize --text-previews`。MCP 和 SDK 仍需显式开启文字预览。
 
 | 调用方式 | 参数 / 命令 |
 | --- | --- |
-| CLI | `pnpm cg convert --input design.cgpkg --to psd --text-previews --output out.psd` |
+| CLI | `pnpm cg convert --input design.cgpkg --to psd` |
 | MCP `cg_convert` | `{ input, output, to: 'psd', textPreviews: true }`（输入为 `.cgpkg`） |
 | SDK `convertDesign` | `convertDesign(bytes, { to: 'psd', textPreviews: true, textPreviewRasterizer })` |
 
@@ -73,7 +73,7 @@ Txt2 里存的是**字形编号（glyph ID）和字体度量**。同名但不同
 
 ```bash
 pnpm cg convert --input ./design.cgpkg --to psd \
-  --text-previews --font-package \
+  --font-package \
   --output ./dist/design.psd --report ./dist/design.report.json
 # 产物：./dist/design.psd 与 ./dist/design.fonts/
 ```

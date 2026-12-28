@@ -372,7 +372,8 @@ try {
     let response;
     const output = join(dir, name + '.' + to);
     const program = createProgram({ stdout: json => { response = JSON.parse(json); }, stderr: () => {} });
-    await program.parseAsync(['convert', '--input', source, '--to', to, '--output', output, ...flags], { from: 'user' });
+    // Keep this layout-only check independent of a browser and match the SDK without a rasterizer.
+    await program.parseAsync(['convert', '--input', source, '--to', to, '--output', output, '--no-rasterize', ...flags], { from: 'user' });
     if (!response.ok) return response;
     return { ...response, file: await readFile(output) };
   }
@@ -386,7 +387,7 @@ try {
   assert.ok(!off.degraded.some(d => d.feature === 'text.generated-layout'));
   assert.deepEqual(off.file, Buffer.from((await convertDesign(pkg, { to: 'psd', generateTextLayout: false })).data.bytes));
   assert.ok((await cli('other', 'figma')).ok);
-  assert.ok((await cli('raster', 'psd', '--rasterize-text')).ok);
+  assert.equal((await cli('conflict-raster', 'psd', '--rasterize-text')).error.code, 'RASTERIZE_REQUIRED');
   assert.equal((await cli('conflict', 'psd', '--generate-txt2', '--rasterize-text')).error.code, 'PSD_TXT2_CONFLICT');
   assert.equal((await cli('invalid', 'figma', '--generate-txt2')).error.code, 'PSD_TXT2_CONFLICT');
 } finally {

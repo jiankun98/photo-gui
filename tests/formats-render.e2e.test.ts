@@ -2,10 +2,13 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { writePsd, type Psd } from 'ag-psd';
+import { readPsd, writePsd, type Psd } from 'ag-psd';
+import { createProgram } from '@canvas-gui/agent/cli';
+import { createScene } from '@canvas-gui/core/scene';
+import { sha256OfBytes, sha256OfText } from '@canvas-gui/core/schema';
 import { compileScene } from '@canvas-gui/core/compile';
 import { renderBuild, writeBuild } from '@canvas-gui/core/render';
-import { readPngSize } from '@canvas-gui/core/package';
+import { packPackage, readPngSize } from '@canvas-gui/core/package';
 import { unpackPackage } from '@canvas-gui/core/package/browser';
 import type { ProjectedScene } from '@canvas-gui/document';
 import { encodePngRgba, writeFormatZip } from '@canvas-gui/formats-shared';
@@ -187,6 +190,55 @@ afterEach(async () => {
 });
 
 describe.skipIf(!chromiumPath)('imported formats render through core compiler (e2e)', () => {
+  it('renders SVG, Canvas and editable text by default for CLI package to PSD, with opt-outs', async () => {
+    const scene = createScene({ canvas: { width: 120, height: 60 } });
+    const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><circle cx="16" cy="16" r="12"/></svg>';
+    const script = 'CG.registerCanvas("art", env => env.ctx.fillRect(0, 0, 32, 32))';
+    const frame = { x: 0, y: 0, width: 32, height: 32 };
+    const fontPath = 'assets/fonts/test.ttf';
+    scene.assets = { fonts: [{ id: 'font', path: fontPath, mime: 'font/ttf', family: 'RenderTest', weight: 400,
+      style: 'normal', license: 'test', source: 'fixture', sha256: sha256OfBytes(fontBytes) }] };
+    scene.root.children.push(
+      { type: 'svg', id: 'icon', frame, style: {}, source: { path: 'nodes/icon.svg', sha256: sha256OfText(svg) } },
+      { type: 'canvas', id: 'art', frame: { ...frame, x: 40 }, style: {}, renderer: 'canvas2d', apiVersion: 1,
+        seed: 1, source: { path: 'nodes/art.js', sha256: sha256OfText(script) } },
+      { type: 'text', id: 'title', frame: { ...frame, x: 80 }, text: 'A', fontAsset: 'font', style: { fontSize: 20 } }
+    );
+    const input = path.join(root, 'poster.cgpkg');
+    await fs.writeFile(input, packPackage({ scene, assets: new Map([[fontPath, fontBytes]]),
+      sources: new Map([['nodes/icon.svg', svg], ['nodes/art.js', script]]), compiledHtml: '',
+      preview: encodePngRgba(120, 60, new Uint8Array(120 * 60 * 4))!, renderReport: {},
+      versions: { renderer: '1', compiler: '1' } }).bytes);
+    async function convert(...flags: string[]) {
+      const previous = process.exitCode;
+      let response = '';
+      try {
+        const program = createProgram({ stdout: value => { response = value; }, stderr: () => {} });
+        await program.parseAsync(['convert', '--input', input, '--to', 'psd', ...flags], { from: 'user' });
+        const report = JSON.parse(response);
+        expect(report.ok, response).toBe(true);
+        return report;
+      } finally {
+        process.exitCode = previous;
+      }
+    }
+    expect((await convert()).unsupported).toEqual([]);
+    const psd = readPsd(await fs.readFile(path.join(root, 'poster.psd')), {
+      skipLayerImageData: true, skipCompositeImageData: true, skipThumbnail: true
+    });
+    for (const name of ['icon', 'art', 'title']) {
+      const layer = psd.children!.find(l => l.name === name)!;
+      expect(layer.right! - layer.left!).toBeGreaterThan(0);
+      if (name === 'title') expect(layer.text?.text).toBe('A');
+    }
+    expect((await convert('--no-execute-canvas-scripts')).unsupported).toMatchObject([{ feature: 'scene.canvas' }]);
+    expect((await convert('--no-rasterize')).unsupported).toMatchObject([{ feature: 'scene.svg' }, { feature: 'scene.canvas' }]);
+    expect((await convert('--rasterize-text')).unsupported).toEqual([]);
+    expect(readPsd(await fs.readFile(path.join(root, 'poster.psd')), {
+      skipLayerImageData: true, skipCompositeImageData: true, skipThumbnail: true
+    }).children!.some(layer => layer.text)).toBe(false);
+  }, 120_000);
+
   it('exports a readable cgpkg with a Chromium preview', async () => {
     const converted = await convertDesign(sketchFixture(), { from: 'sketch', to: 'cgpkg', fileName: 'poc.sketch',
       renderPreview: createNodePackagePreviewRenderer(chromiumPath!) });

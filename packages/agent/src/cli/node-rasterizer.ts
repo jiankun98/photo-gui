@@ -7,7 +7,7 @@
  * 做法：为单个节点构造一个只含该节点的临时 Scene（画布尺寸=节点尺寸，节点落在原点），
  * 经 core 编译器 + 无头 Chromium 渲染，背景透明。只用于转换，不参与确定性导出。
  *
- * Canvas 节点需要执行包内脚本，默认关闭，仅对可信包显式启用。
+ * 底层默认不执行 Canvas 脚本。CLI 从 .cgpkg 转 PSD 时默认启用。
  */
 
 import fs from 'node:fs/promises';
@@ -129,6 +129,7 @@ export function createNodeRasterizer(options: NodeRasterizerOptions): SceneRaste
         height,
         background: 'transparent',
         executablePath,
+        chromiumSandbox: true,
         ...(options.timeoutMs ? { timeoutMs: options.timeoutMs } : {})
       });
       if (!rendered.ok || !rendered.png) {
@@ -155,7 +156,7 @@ export async function createCgpkgNodeRasterizer(
   }
   const unpacked = unpackPackage(bytes);
   if (!unpacked.ok || !unpacked.data) {
-    return { ok: false, error: { code: 'CGPKG_UNPACK_FAILED', message: 'Cannot unpack .cgpkg for text preview rasterization' } };
+    return { ok: false, error: unpacked.errors[0] ?? { code: 'CGPKG_UNPACK_FAILED', message: 'Cannot unpack .cgpkg for rendering' } };
   }
   return {
     ok: true,

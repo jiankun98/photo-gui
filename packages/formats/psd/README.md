@@ -94,6 +94,7 @@ PSD 与 CGPKG/Scene 之间往返支持以下可直接用于案例图的通用文
 - 纯色文字与旋转（`node.rotation`）；
 - 文字渐变填充：CSS `background-image: linear-gradient(...)` + `background-clip: text` + `-webkit-text-fill-color: transparent` 对应 PSD `Gradient Overlay` 效果；支持任意 CSS 角度的线性渐变、颜色与透明度停止点；
 - 文字描边：CSS `-webkit-text-stroke` / `-webkit-text-stroke-width` / `-webkit-text-stroke-color` 对应 PSD 文字层的 `Stroke` 效果，居中描边，支持颜色、宽度与透明度；
+- 文本框边框：从 `.cgpkg` 导出时，`border: 4px solid #40e4bf` 或等价的 `borderWidth`、`borderStyle`、`borderColor` 会生成同组的独立形状层和可编辑文字层。形状使用内侧描边，颜色透明度写入形状层的不透明度。支持像素圆角、旋转、实线、虚线和点线。虚线和点线的间距、拐角衔接可能与浏览器有差异。单边边框、各边宽度不同等复杂样式在开启渲染时会将整个文字节点转为像素图层，报告标记为 `text-style:text-border`。
 - 文字阴影：`text-shadow` 与 `filter: drop-shadow(...)` 都可映射为多个 PSD 投影效果，使用正常混合模式并保留偏移、模糊和颜色/透明度。
 
 其他无法结构化的文字样式（如径向/锥形渐变文字、`blur()` 等非 `drop-shadow` 滤镜、竖排 `writing-mode`、文字层背景）在提供 `--rasterize` 时会**按节点自动栅格化为图片图层**，并在 `degraded` 中记录 `scene.text` / `rasterize`；没有栅格化器时保留可编辑文字并记录忽略的 CSS 属性。基础通用样式已验证可生成可编辑 PSD 文字与 `Txt2`；Photoshop 实机外观复核仍待补。
@@ -148,7 +149,7 @@ const { bytes, textLayers } = await convertPsdIcc(input, {
 导出含可编辑文字的 PSD 或 PSB 时，会自动尝试生成文档级 Txt2。需要提供字体文件所在的资产存储，无需源 PSD。命令行示例在仓库根目录构建后运行。
 
 ```bash
-pnpm cg convert --input ./design.cgpkg --to psd --rasterize --output ./layout-test.psd --report ./layout-test.json
+pnpm cg convert --input ./design.cgpkg --to psd --output ./layout-test.psd --report ./layout-test.json
 ```
 
 ```ts
@@ -156,7 +157,9 @@ const result = await exportPsd(document, { assets });
 if (result.ok && result.data) console.log(result.data.degraded);
 ```
 
-CLI 保留显式开启开关 `--generate-txt2`，用 `--no-generate-txt2` 关闭。`exportPsd`、`convertDesign`、`exportDesign` 和 MCP 的 `cg_convert` 使用 `generateTextLayout: false` 关闭。关闭后仍导出可编辑文字。使用 `--rasterize` 可以为可编辑文字附带预览。配合 `--rasterize-text` 会把文字转为图片并跳过自动排版，不能同时显式指定 `--generate-txt2`。
+CLI 从 `.cgpkg` 转 PSD 默认渲染 SVG、复杂 CSS 和文字预览，并执行 Canvas 脚本。只对可信文件使用默认命令。用 `--no-execute-canvas-scripts` 跳过 Canvas，或用 `--no-rasterize` 关闭自动渲染。
+
+CLI 保留显式开启开关 `--generate-txt2`，用 `--no-generate-txt2` 关闭。`exportPsd`、`convertDesign`、`exportDesign` 和 MCP 的 `cg_convert` 使用 `generateTextLayout: false` 关闭。关闭后仍导出可编辑文字。使用 `--rasterize-text` 会把文字转为图片并跳过自动排版，不能同时显式指定 `--generate-txt2`。
 
 - 支持横排点文字、同层多字体、多字号、多颜色样式区间、常用简繁汉字、拉丁字符及 BMP 常用符号（如 `→ € ¥ © ® ™ ± × ÷ ●`）、显式换行（含空行与尾部换行）、左中右及 `justify-*` 对齐、旋转、字距、下划线（Txt2 键 `16: 2`）与删除线（键 `15: 2`）。字体须有可识别的 PostScript 名、Unicode cmap 4 或 12 和水平度量表。
 - 行高支持数值像素或字符串（`'24px'`、`'1.4'`、`'1.5em'`、`'120%'`、`'normal'`），统一换算为像素 leading，TySh 与 Txt2 保持一致。复杂塑形脚本区（阿拉伯、希伯来、天城文、泰文、缅甸文、组合附加符号等）和仿射矩阵仍不支持生成，触发整份回退。
@@ -168,7 +171,7 @@ CLI 保留显式开启开关 `--generate-txt2`，用 `--no-generate-txt2` 关闭
 - 拉丁非 CJK 行框采用 Photoshop 2026 实测关系：外层顶线 `top = (units + sCapHeight)/2`，内层顶线 `innerTop = top`，内层底线 `innerBottom = (units - sCapHeight)/2`，外层底线 `bottom = -head.yMin`（已核对 14 种拉丁字体原生 Txt2）；无 `sCapHeight` 时回退原字体度量。CJK 字体按 `typoAsc` 作顶线，并使用 `gvar` 计算当前字重下 h、p 轮廓上下界作内层行框；CJK 判定改为扫描 `cmap` 是否映射 `U+4E00–9FFF` 汉字（兼容缺少 U+4E00 的子集字体）。
 - `text.variable-font` 的 `experimental-weight-axis` 记录列出实际写入的字重。TySh 单独无法保存此轴值，若 Photoshop 放弃 Txt2，仍可能显示默认实例。可用 `inspectPsdTextLayout` 查看样式的 `designCoordinates`，其顺序对应字体轴顺序。
 - 缺字（字形不在字体中）、复杂塑形或回读不一致时，导出器放弃整份 Txt2，按原流程导出，并在 `degraded` 中记录 `text.generated-layout`。没有可编辑文字层时不生成 Txt2。单独指定 `preserveNativeTextLayout: true` 时只尝试保留原生排版。显式将保留和生成都设为 `true` 时按冲突回退。
-- **文字层像素缓存与“打开即见字”**：Photoshop 打开 PSD 时使用文字层自带的像素通道显示，不会自动按 Txt2/TySh 光栅化。若 UDD 没有 `text.preview`，文字层像素框为空（`degraded` 记录 `text.raster-preview`），虽然文字参数 0 警告且可编辑，画面上需触发一次文字重排（如编辑文字）才显示。从 `.cgpkg` 转出时推荐用 **`--text-previews`**（CLI）/ `textPreviews: true`（MCP `cg_convert`、SDK `convertDesign` 需配 `textPreviewRasterizer`）：它只为可编辑文字渲染预览位图（内部走独立 `textPreviewRasterizer` 钩子），**不会**像 `--rasterize` 那样把 SVG/Canvas/复杂 CSS 节点也栅格化，所有文字层保持可编辑、Txt2 保留且首开即见字。
+- Photoshop 打开 PSD 时使用文字层自带的像素通道显示。若 UDD 没有 `text.preview`，报告的 `degraded` 会记录 `text.raster-preview`，可能需要触发文字重排才显示。仅渲染文字预览时，CLI 使用 `--no-rasterize --text-previews`，MCP 使用 `textPreviews: true`，SDK 的 `convertDesign` 还需提供 `textPreviewRasterizer`。
 
 [Windows Photoshop 2026 实测](../../../后续解决方案评估.md) 中，峰会海报的 35 层和小票海报的 20 层文字首次打开及编辑另存重开均无警告。缺少本机擎天简字体时，峰会海报使用该字体的 3 层仍会报警。验证新字体或新版本时，请在副本上检查图层警告、文字和位置，编辑后另存、关闭再重开。离线自检可运行 `node scripts/verify-psd-generate-txt2.mjs`。
 

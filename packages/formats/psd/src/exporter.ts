@@ -54,6 +54,7 @@ import {
 } from '@canvas-gui/formats-shared';
 import { writeWithNativeLayout, writeWithSketchLayout } from './text-layout.js';
 import { resolveFontAssetForStyle, resolveLineHeightPx } from './font-resolve.js';
+import { rectangleBorder } from './rectangle-border.js';
 import type { Txt2GenerationOptions, UsedTxt2Font } from './generate-text-layout.js';
 import { psdDocumentDigest, readPsdNativeOrigin } from './native-origin.js';
 import { tryPatchNativeDelta } from './native-delta.js';
@@ -293,10 +294,20 @@ function vectorStrokeFromUdd(strokes: UddStroke[] | undefined): Layer['vectorStr
   return {
     strokeEnabled: true,
     lineWidth: { units: 'Pixels', value: stroke.width },
+    ...(stroke.dash?.length ? {
+      lineDashSet: stroke.dash.map(value => ({ units: 'Points' as const, value })),
+      lineCapType: stroke.dash[0] === 0 ? 'round' as const : 'butt' as const
+    } : {}),
     lineAlignment: stroke.position === 'inside' || stroke.position === 'outside' ? stroke.position : 'center',
     content: { type: 'color', color: { r: color.r, g: color.g, b: color.b } },
     opacity: (stroke.opacity ?? 1) * color.a
   };
+}
+
+function vectorPaint(fill: Layer['vectorFill'], stroke: Layer['vectorStroke']): Partial<Layer> {
+  // A stroke-only shape needs a content descriptor with the interior explicitly disabled.
+  if (stroke) return { vectorFill: fill ?? stroke.content, vectorStroke: { ...stroke, fillEnabled: !!fill } };
+  return fill ? { vectorFill: fill } : {};
 }
 
 function shadowToPsd(effect: UddShadowEffect): Record<string, unknown> {
@@ -1397,8 +1408,7 @@ async function convertNodeInner(
         ...base,
         name: node.name,
         imageData: preview,
-        ...(vectorFill ? { vectorFill } : {}),
-        ...(vectorStroke ? { vectorStroke } : {}),
+        ...vectorPaint(vectorFill, vectorStroke),
         ...(effects ? { effects } : {}),
         vectorMask: { paths: ellipseBezierPaths(frame), disable: false, invert: false }
       };
@@ -1431,8 +1441,7 @@ async function convertNodeInner(
           ...base,
           name: node.name,
           imageData: preview,
-          ...(vectorFill ? { vectorFill } : {}),
-          ...(vectorStroke ? { vectorStroke } : {}),
+          ...vectorPaint(vectorFill, vectorStroke),
           ...(effects ? { effects } : {}),
           vectorMask: { paths, disable: false, invert: false }
         };
@@ -1443,6 +1452,11 @@ async function convertNodeInner(
         message: 'Shape path could not be converted; exported as rectangle',
         nodeId: node.id
       });
+    }
+    const vectorStroke = vectorStrokeFromUdd(node.strokes);
+    if (!fillColor && node.shape.type === 'rectangle' && vectorStroke?.lineAlignment === 'inside') {
+      const border = rectangleBorder(frame, node, vectorStroke, MAX_PREVIEW_PIXELS);
+      if (border) return { ...base, ...border, effects: effectsFromUdd(node, ctx) };
     }
     const preview = rgbaFill(width, height, fillColor);
     if (!preview) {
@@ -1455,14 +1469,12 @@ async function convertNodeInner(
       return undefined;
     }
     const vectorFill = vectorFillFromUdd(node.fills);
-    const vectorStroke = vectorStrokeFromUdd(node.strokes);
     const effects = effectsFromUdd(node, ctx);
     return {
       ...base,
       name: node.name,
       imageData: preview,
-      ...(vectorFill ? { vectorFill } : {}),
-      ...(vectorStroke ? { vectorStroke } : {}),
+      ...vectorPaint(vectorFill, vectorStroke),
       ...(effects ? { effects } : {}),
       // vectorFill 必须配 vectorMask，否则 Photoshop 会把填充铺满整个画布。
       ...(vectorFill || vectorStroke
@@ -1529,8 +1541,7 @@ async function convertNodeInner(
       ...base,
       name: node.name,
       imageData: preview,
-      ...(vectorFill ? { vectorFill } : {}),
-      ...(vectorStroke ? { vectorStroke } : {}),
+      ...vectorPaint(vectorFill, vectorStroke),
       ...(effects ? { effects } : {}),
       vectorMask: { paths, disable: false, invert: false }
     };

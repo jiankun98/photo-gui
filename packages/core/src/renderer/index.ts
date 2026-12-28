@@ -40,6 +40,8 @@ export interface RenderInput {
   /** Canvas background; `transparent` allows a fully transparent capture. */
   background?: string;
   executablePath?: string;
+  /** Require the Chromium process sandbox when rendering package nodes. */
+  chromiumSandbox?: boolean;
   timeoutMs?: number;
 }
 
@@ -139,6 +141,7 @@ async function openSession(input: RenderInput): Promise<Session> {
   try {
     browser = await chromium.launch({
       headless: true,
+      chromiumSandbox: input.chromiumSandbox,
       executablePath: resolveExecutable(input.executablePath),
       args: [
         '--disable-lcd-text',
@@ -157,11 +160,18 @@ async function openSession(input: RenderInput): Promise<Session> {
       colorScheme: 'light',
       reducedMotion: 'reduce',
       acceptDownloads: false,
+      ...(input.chromiumSandbox ? { serviceWorkers: 'block' as const } : {}),
       javaScriptEnabled: true,
       permissions: []
     });
 
     const blockedRequests: string[] = [];
+    if (input.chromiumSandbox) {
+      await context.routeWebSocket('**', socket => {
+        blockedRequests.push(socket.url());
+        void socket.close();
+      });
+    }
     const consoleMessages: { type: string; text: string }[] = [];
     const pageErrors: string[] = [];
 
