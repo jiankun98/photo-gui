@@ -86,6 +86,13 @@ try {
       edit({ data }) { for (let i = 0; i < data.length; i++) data[i] = 65535 - data[i]; } }] });
     assert.ok(spot.equals(reference.bytes));
     await click('关闭');
+    await open(join(advanced, 'Stack-source.psd'));
+    await click('通道编辑');
+    await field('plane').selectOption({ label: 'Smart · 智能滤镜蒙版 #8' });
+    const mask = await download('Filter-mask');
+    assert.ok(mask.equals(readFileSync(join(advanced, 'Mask-edited.psd'))));
+    writeFileSync(join(out, 'Filter-reference.psd'), readFileSync(join(advanced, 'Mask-expected.psd')));
+    await click('关闭');
   }
   await open(join(blend, 'Blend.psd'));
   await click('ICC 校色');

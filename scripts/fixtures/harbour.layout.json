@@ -1,0 +1,161 @@
+{
+  "width": 960,
+  "height": 940,
+  "background": "white",
+  "layers": [
+    {
+      "kind": "text",
+      "name": "Banner",
+      "x": 56,
+      "y": 86,
+      "font": "Arial-BoldMT",
+      "size": 48,
+      "color": "1B3351",
+      "text": "A field guide to light"
+    },
+    {
+      "kind": "text",
+      "name": "Caption",
+      "x": 58,
+      "y": 132,
+      "font": "NotoSansSC-Regular",
+      "size": 22,
+      "color": "BE552B",
+      "text": "暮色里的光线   /   WINTER   18:03"
+    },
+    {
+      "kind": "text",
+      "name": "Body",
+      "x": 56,
+      "y": 190,
+      "font": "NotoSansSC-Regular",
+      "size": 29,
+      "color": "1B3351",
+      "leading": 47,
+      "text": "下午六点，Harbour 的灯逐盏亮起。\n天气转凉，水面上的光也随着波浪摇晃。",
+      "styles": [
+        {
+          "end": 5
+        },
+        {
+          "end": 12,
+          "font": "Arial-BoldMT",
+          "size": 34,
+          "color": "BE552B"
+        },
+        {
+          "end": 39
+        }
+      ],
+      "layout": {
+        "type": "paragraph",
+        "width": 640,
+        "height": 210
+      }
+    },
+    {
+      "kind": "text",
+      "name": "Side",
+      "x": 854,
+      "y": 146,
+      "font": "NotoSansSC-Regular",
+      "size": 47,
+      "color": "127B76",
+      "text": "城市夜航",
+      "layout": {
+        "type": "vertical"
+      }
+    },
+    {
+      "kind": "text",
+      "name": "Bend",
+      "x": 100,
+      "y": 482,
+      "font": "Arial-BoldMT",
+      "size": 52,
+      "color": "127B76",
+      "text": "TIDAL LIGHT",
+      "layout": {
+        "type": "arc",
+        "bend": 32
+      }
+    },
+    {
+      "kind": "text",
+      "name": "Route",
+      "x": 0,
+      "y": 0,
+      "font": "ArialMT",
+      "size": 41,
+      "color": "1B3351",
+      "text": "A walk along the waterfront",
+      "layout": {
+        "type": "curve",
+        "knots": [
+          {
+            "anchor": [
+              62,
+              676
+            ],
+            "left": [
+              192,
+              735
+            ],
+            "right": [
+              -68,
+              617
+            ]
+          },
+          {
+            "anchor": [
+              472,
+              581
+            ],
+            "left": [
+              609,
+              541
+            ],
+            "right": [
+              335,
+              621
+            ]
+          },
+          {
+            "anchor": [
+              866,
+              700
+            ],
+            "left": [
+              1000,
+              780
+            ],
+            "right": [
+              732,
+              620
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "kind": "text",
+      "name": "Note",
+      "x": 58,
+      "y": 828,
+      "font": "Tahoma",
+      "size": 35,
+      "color": "1B3351",
+      "text": "แสงยามเย็น   18:03"
+    },
+    {
+      "kind": "text",
+      "name": "End",
+      "x": 58,
+      "y": 889,
+      "font": "ArialMT",
+      "size": 32,
+      "color": "127B76",
+      "text": "ضوء المساء  ٢٠٢٦"
+    }
+  ]
+}

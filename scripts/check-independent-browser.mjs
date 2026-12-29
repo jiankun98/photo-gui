@@ -46,7 +46,7 @@ try {
     console.log(name, 'identical to Node', browser.version());
   };
   await input.setInputFiles(Object.values(files).map(file => join(fonts, file)));
-  for (const name of ['Atlas', 'Path', 'Bilingual']) {
+  for (const name of ['Atlas', 'Path', 'Bilingual', 'Harbour']) {
     await check(name, type, JSON.parse(readFileSync(new URL('./fixtures/' + name.toLowerCase() + '.layout.json', import.meta.url))));
   }
   const destination = readPsd(readFileSync(join(refs, 'Japan.psd')), { skipThumbnail: true,

@@ -32,10 +32,11 @@ function add(test, category, title, left, right, note) {
 }
 for (const test of report.views ?? []) add(test, test.category, test.title, test.left, test.right, test.note);
 for (const test of report.type ?? []) {
-  const path = test.b.includes('Path.psd'), bilingual = test.b.includes('Bilingual.psd');
+  const harbour = test.b.includes('Harbour.psd'), path = test.b.includes('Path.psd'), bilingual = test.b.includes('Bilingual.psd');
   const stage = test.b.endsWith('.before.png') ? '首次打开' : test.b.endsWith('.edited.png') ? '同步改字' : '另存重开';
-  add(test, '文字排版', (path ? '曲线路径' : bilingual ? '中英混排' : '综合排版') + ' · ' + stage, '独立母稿', report.reflow ? '独立生成' : 'JSON 生成',
-    bilingual ? '30 磅中文与 35 磅英文混排，行距 52 像素。段落框收窄 14% 后，三行变为四行。'
+  add(test, '文字排版', (harbour ? '城市夜航' : path ? '曲线路径' : bilingual ? '中英混排' : '综合排版') + ' · ' + stage, '独立母稿', report.reflow ? '独立生成' : 'JSON 生成',
+    harbour ? '八层多语言版式，检查 47 像素中文竖排、中英混排数字、弧形和贝塞尔曲线、泰文及阿拉伯文。'
+      : bilingual ? '30 磅中文与 35 磅英文混排，行距 52 像素。段落框收窄 14% 后，三行变为四行。'
       : path ? '贝塞尔曲线由三个锚点和方向手柄定义。追加字符后，检查行尾位置和旋转方向。'
       : '11 个可编辑文字层，含混合样式、自动折行、竖排、弧形、阿拉伯文和泰文。改字时段落框收窄 14%。');
 }

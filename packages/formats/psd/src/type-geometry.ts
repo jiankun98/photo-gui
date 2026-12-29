@@ -65,12 +65,18 @@ export function geometry(layout: UddTextLayout, text: LayerTextData) {
     text.warp = { style: 'arc', value: layout.bend, perspective: 0, perspectiveOther: 0, rotate: 'horizontal' };
   } else if (!vertical && layout.type !== 'point') throw Error('Unknown text layout');
 
-  function along(distance: number) {
+  function along(distance: number, preview = false) {
     let low = 0, high = samples.length - 1;
     while (high - low > 1) {
       const mid = (low + high) >>> 1;
       if (samples[mid].length < distance) low = mid;
       else high = mid;
+    }
+    // Use two adjacent segments to stabilize the rotation of rasterized
+    // glyphs. Keep the finer arc-length table for the editable Txt2 data.
+    if (preview) {
+      low -= low % 2;
+      high = Math.min(low + 2, samples.length - 1);
     }
     const a = samples[low], b = samples[high];
     const cos = (b.x - a.x) / (b.length - a.length), sin = (b.y - a.y) / (b.length - a.length);

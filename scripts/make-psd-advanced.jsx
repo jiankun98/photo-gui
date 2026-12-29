@@ -44,9 +44,27 @@ function advancedControls(p) {
             save(doc, stage);
         } finally { doc.close(SaveOptions.DONOTSAVECHANGES); }
     }
+    function stackControl(edited, inverse, name) {
+        stage = name;
+        withOpenedPsd(p.plates + '/Smart-' + (edited ? 'expected' : 'source') + '.psd', function(doc) {
+            doc.activeLayer = doc.layers[0];
+            if (doc.activeLayer.kind !== LayerKind.SMARTOBJECT) throw Error('Smart object required');
+            doc.selection.select([[120,40],[872,16],[950,116],[255,184]]);
+            doc.selection.feather(22);
+            if (inverse) doc.selection.invert();
+            doc.activeLayer.applyGaussianBlur(6);
+            executeAction(charIDToTypeID('Invr'), undefined, DialogModes.NO);
+            var box = new ActionDescriptor();
+            box.putUnitDouble(charIDToTypeID('Rds '), charIDToTypeID('#Pxl'), 4);
+            executeAction(stringIDToTypeID('boxblur'), box, DialogModes.NO);
+            save(doc, name);
+        });
+    }
     try {
         app.displayDialogs = DialogModes.NO; app.preferences.rulerUnits = Units.PIXELS;
         for (var i=0; i<2; i++) {
+            stackControl(!!i, false, 'Stack-' + (i ? 'expected' : 'source'));
+            if (i) stackControl(false, true, 'Mask-expected');
             printControl(8, !!i);
             printControl(16, !!i);
             stage = 'Filter-' + (i ? 'expected' : 'source');

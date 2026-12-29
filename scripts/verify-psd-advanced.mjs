@@ -4,11 +4,11 @@ import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { readPsd, writePsdUint8Array, getLayerImageData, getLayerRealMaskImageData,
-  getFilterEffectsMaskImageData } from 'ag-psd';
+  getFilterEffectsMaskExtraImageData, getFilterEffectsMaskImageData } from 'ag-psd';
 import { ensureReaderHooks } from '../packages/formats/psd/dist/importer.js';
 import { editPsdChannels, listPsdChannels } from '../packages/formats/psd/dist/index.js';
 import { encoded, mergedPlanes, setMerged } from '../packages/formats/psd/dist/icc-channels.js';
-import { filterCache } from '../packages/formats/psd/dist/smart-filter.js';
+import { filterCache, maskedPreview } from '../packages/formats/psd/dist/smart-filter.js';
 ensureReaderHooks();
 const dir = process.argv[2];
 const read = b => readPsd(b, { useRawData: true, skipThumbnail: true });
@@ -128,23 +128,65 @@ assert.equal(filter('invert')[0], 65535);
 assert.equal(filter('box blur')[4], 21845);
 assert.ok(filter('gaussian blur')[4] > 21845);
 assert.throws(() => filter('motion blur'), /Unsupported/);
+// Ordered filters are noncommutative with per-filter blending. Disabled
+// entries remain in the descriptor but have no effect on cached samples.
+const invert = { type: 'invert', enabled: true, opacity: 1, blendMode: 'normal' };
+const multiply = { ...invert, blendMode: 'multiply' };
+const disabled = { type: 'motion blur', enabled: false, opacity: 1 };
+const input = { width: 1, height: 1, data: Uint8ClampedArray.of(51,51,51,255) };
+const run = list => filterCache({ placedLayer: { filter: { enabled: true, list } } }, input).data[0];
+// Opaque 20% gray with an 80% gray filter result. Overlay and hard
+// light have different outputs, so reversing the two inputs is visible.
+for (const [blendMode, expected] of Object.entries({
+  normal: 204, multiply: 41, screen: 214, darken: 51, lighten: 204,
+  overlay: 82, 'hard light': 173, difference: 153, exclusion: 173
+})) assert.equal(run([{ ...invert, blendMode }]), expected, blendMode);
+assert.equal(run([multiply, disabled, invert]), 214);
+assert.equal(run([invert, multiply]), 41);
+assert.equal(run([{ ...invert, opacity: 0.5 }]), 128);
+assert.throws(() => run([invert, { ...invert, blendMode: 'hue' }]), /blending/);
+assert.throws(() => run(Array(33).fill(invert)), /Excessive/);
+assert.equal(input.data[0], 51);
+const record = { id: 'instance', depth: 8, left: 2, top: 3, right: 5, bottom: 4,
+  channels: [0,1,2].map(() => ({ compressionMode: 0, data: Uint8Array.of(0,0,0) })).concat([undefined,undefined]),
+  extra: { left: 3, top: 3, right: 4, bottom: 4, compressionMode: 0, data: Uint8Array.of(128) } };
+const stack = { enabled: true, maskEnabled: true, maskExtendWithWhite: false, list: [invert] };
+const masked = { left: 2, top: 3, right: 5, bottom: 4, placedLayer: { placed: 'instance', filter: stack },
+  rawData: { colorMode: 3, bitsPerChannel: 8, large: false, channels: [0,1,2].map(id =>
+    ({ id, compression: 0, data: Uint8Array.of(255,255,255) })) } };
+const preview = () => maskedPreview({ filterEffectsMasks: [record], bitsPerChannel: 8 }, masked);
+close(preview().imageData.data, [0,0,0,255,128,128,128,255,0,0,0,255]);
+stack.maskExtendWithWhite = true;
+close(preview().imageData.data, [255,255,255,255,128,128,128,255,255,255,255,255]);
+stack.maskEnabled = false;
+assert.equal(preview(), masked);
 console.log('Smart filters, transparency, named spot and saved selection PSD/PSB passed');
 if (dir) {
-  for (const name of ['CMYK8','CMYK16','Filter']) {
+  save('Mask-source', load('Stack-source'));
+  for (const name of ['CMYK8','CMYK16','Filter','Stack','Mask']) {
     const source = load(name+'-source'), target = read(load(name+'-expected'));
-    const edits = name === 'Filter' ? [{ layerId: 8, embedded: [{ layerId: 23, channel: 'red', edit }] }] :
+    const smart = !name.startsWith('CMYK');
+    const edits = name === 'Mask' ? [{ layerId: 8, channel: 'filterMask', edit }] :
+      smart ? [{ layerId: 8, embedded: [{ layerId: 23, channel: 'red', edit }] }] :
       [{ layerId: 2, channel: 'cyan', edit }, { channel: 'spot', spot: 'Vermilion', edit }];
     const { bytes } = await editPsdChannels(source, { edits });
     const result = read(bytes), ref = planes(target);
-    if (name !== 'Filter') {
+    if (!smart) {
       const spotOnly = read((await editPsdChannels(source, { edits: [edits[1]] })).bytes);
       const original = planes(read(source));
       planes(spotOnly).forEach((a, i) => close(a, i === 5 ? ref[i] : original[i]));
     }
     assert.equal(result.channels, target.channels);
-    const max = name === 'Filter' ? 12 : name === 'CMYK8' ? 1 : 2;
+    const max = { Filter: 12, Stack: 5, Mask: 1, CMYK8: 1, CMYK16: 2 }[name];
     planes(result).forEach((a, i) => close(a, ref[i], i === 5 ? 0 : max));
-    if (name === 'Filter') {
+    if (smart) {
+      if (name !== 'Filter') {
+        assert.ok((await listPsdChannels(source)).some(p => p.layerId === 8 && p.channel === 'filterMask'));
+        const mask = doc => getFilterEffectsMaskExtraImageData(doc.filterEffectsMasks[0]).data;
+        assert.ok(mask(target).some(v => v > 0 && v < 65535));
+        close(mask(result), mask(target));
+        close(getLayerImageData(result.children[1]).data, getLayerImageData(target.children[1]).data, name === 'Mask' ? 0 : 10);
+      }
       assert.deepEqual(result.children[1].placedLayer.filter, target.children[1].placedLayer.filter);
       close(getFilterEffectsMaskImageData(result.filterEffectsMasks[0]).data,
         getFilterEffectsMaskImageData(target.filterEffectsMasks[0]).data, 1);

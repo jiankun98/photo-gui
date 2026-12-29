@@ -169,7 +169,7 @@ function overlay(s: number, d: number) {
   return d < 127.5 ? 2 * s * d / 255 : 255 - 2 * (255 - s) * (255 - d) / 255;
 }
 
-const BLENDS: Record<string, BlendFn> = {
+export const BLENDS: Readonly<Record<string, BlendFn>> = {
   normal: (sr, sg, sb) => [sr, sg, sb],
   multiply: (sr, sg, sb, dr, dg, db) => [(sr * dr) / 255, (sg * dg) / 255, (sb * db) / 255],
   screen: (sr, sg, sb, dr, dg, db) => [255 - ((255 - sr) * (255 - dr)) / 255, 255 - ((255 - sg) * (255 - dg)) / 255, 255 - ((255 - sb) * (255 - db)) / 255],

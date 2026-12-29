@@ -35,6 +35,13 @@ if (existsSync(join(root, 'Spot.psd'))) {
   };
   assert.deepEqual(spot('Spot.psd'), spot('color-live/Spot.ps-resaved.psd'));
 }
+if (existsSync(join(root, 'Filter-mask.psd'))) {
+  for (const name of ['Filter-reference', 'Filter-mask']) live('color-live/' + name + '.ps-live.json');
+  const mask = compare('color-live/Filter-reference.ps-render.png', 'color-live/Filter-mask.ps-render.png');
+  assert.equal(mask.changed, 0);
+  report.views.push({ category: 'Web 下载', title: 'RGB16 · 智能滤镜蒙版', left: 'Photoshop 反选', right: '浏览器下载',
+    note: '在浏览器反转羽化蒙版，核对三层智能滤镜的局部效果。', ...mask });
+}
 const delta = compare('color-live/Channel-reference.ps-render.png', 'color-live/Channel.ps-render.png');
 assert.equal(delta.changed, 0);
 report.views.push({ category: 'Web 下载', title: 'RGB16 · 反转红通道', left: 'Node 输出', right: '浏览器下载',

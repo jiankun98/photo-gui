@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { readPsd, getLayerMaskImageData, getLayerRealMaskImageData, getFilterEffectsMaskImageData } from 'ag-psd';
+import { readPsd, getLayerMaskImageData, getLayerRealMaskImageData, getFilterEffectsMaskExtraImageData, getFilterEffectsMaskImageData } from 'ag-psd';
 import { ensureReaderHooks } from '../packages/formats/psd/dist/importer.js';
 import { extraChannels } from '../packages/formats/psd/dist/extra-channels.js';
 import { precisionChecks } from './precision-checks.mjs';
@@ -36,6 +36,8 @@ function equal(a,b,max) {
   assert.equal(i, -1, 'Native sample ' + i + ' differs by ' + Math.abs(a[i] - b[i]));
 }
 for (const [name, label, note] of [
+  ['Stack','多滤镜堆叠','依次执行高斯模糊、反相和方框模糊，使用 22 像素羽化的四边形蒙版。'],
+  ['Mask','滤镜蒙版','只反转智能滤镜蒙版。独立参考在 Photoshop 中先反选再创建滤镜。'],
   ['Filter','智能滤镜','16 位嵌入对象反转红通道，保留 6 像素高斯模糊。'],
   ['Vector8','复合蒙版 8 位','矩形、三次曲线挖孔、交集、排除与渐变像素蒙版。'],
   ['Vector16','复合蒙版 16 位','高位深矢量路径与可编辑渐变蒙版叠加。'],
@@ -64,8 +66,15 @@ for (const [name, label, note] of [
       !layer.mask?.fromVectorData && getLayerMaskImageData(layer);
     assert.ok(raster);
     equal(raster.data, getLayerRealMaskImageData(ref.children[1]).data, 1);
-    assert.ok(preview.mae < 1);
-  } else if (name === 'Filter') {
+    assert.ok(preview.max <= 8 && preview.mae < (name === 'Vector8' ? 0.004 : 0.11));
+  } else if (!name.startsWith('CMYK')) {
+    if (name !== 'Filter') {
+      const filters = result.children[1].placedLayer.filter;
+      assert.equal(filters.maskEnabled, true);
+      assert.deepEqual(filters.list.map(f => f.type), ['gaussian blur', 'invert', 'box blur']);
+      const mask = doc => getFilterEffectsMaskExtraImageData(doc.filterEffectsMasks[0]).data;
+      equal(mask(result), mask(ref), 1);
+    }
     const item = result.children[1].placedLayer.filter.list[0];
     assert.equal(item.type, 'gaussian blur');
     assert.equal(item.filter.radius.value, 6);

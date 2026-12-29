@@ -26,5 +26,8 @@ Write-Output "Static font control opened with $($data.open.warnings) warnings an
 if (Test-Path -LiteralPath "$root/Spot.psd") {
     & "$PSScriptRoot/verify-psd-p0-live.ps1" -Paths @("$root/Spot.psd") -OutDir "$root/color-live"
 }
+if (Test-Path -LiteralPath "$root/Filter-mask.psd") {
+    & "$PSScriptRoot/verify-psd-p0-live.ps1" -Paths @("$root/Filter-mask.psd","$root/Filter-reference.psd") -OutDir "$root/color-live"
+}
 node "$PSScriptRoot/check-psd-web-live.mjs" $root
 if ($LASTEXITCODE) { throw 'Web download comparison failed' }

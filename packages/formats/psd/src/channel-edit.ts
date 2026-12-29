@@ -3,7 +3,7 @@ import { zlibSync } from 'fflate';
 import { ensureReaderHooks } from './importer.js';
 import { coverage, composeHighDepth, composeLayersRgba, nativeChannels, replaceColorModeDataSection, supportsBlend } from './native-rebuild.js';
 import { alignGlobalMask } from './global-mask.js';
-import { filterCache } from './smart-filter.js';
+import { filterCache, filterRecord, maskedPreview, maskPixels } from './smart-filter.js';
 import { extraChannels, spotNames } from './extra-channels.js';
 import { setMerged } from './icc-channels.js';
 
@@ -16,7 +16,7 @@ export interface Plane {
 
 type RasterEdit = {
   layerId: number;
-  channel: 'red' | 'green' | 'blue' | 'cyan' | 'magenta' | 'yellow' | 'black' | 'alpha' | 'mask';
+  channel: 'red' | 'green' | 'blue' | 'cyan' | 'magenta' | 'yellow' | 'black' | 'alpha' | 'mask' | 'filterMask';
   edit: (plane: Plane) => void;
 };
 export type ChannelEdit = RasterEdit | {
@@ -78,6 +78,8 @@ export function listPsdChannels(input: Uint8Array) {
         : layer.text || layer.placedLayer || layer.children || layer.vectorFill || layer.adjustment)) continue;
       result.push({ layerId: layer.id, path, channel });
     }
+    if (doc.colorMode === 3 && layer.id && filterRecord(doc, layer)?.extra)
+      result.push({ layerId: layer.id, path, channel: 'filterMask' });
     layer.children?.forEach(l => visit(l, path + ' / '));
   }
   if (doc.colorMode === 3 || doc.colorMode === 4) doc.children?.forEach(l => visit(l, ''));
@@ -88,6 +90,20 @@ export function listPsdChannels(input: Uint8Array) {
 
 function patch(doc: Psd, layer: Layer, op: RasterEdit) {
   const raw = layer.rawData;
+  if (op.channel === 'filterMask') {
+    const cache = filterRecord(doc, layer);
+    if (doc.colorMode !== 3 || !cache?.extra || cache.depth !== doc.bitsPerChannel)
+      throw Error('Expected a native RGB smart filter mask');
+    const mask = maskPixels(cache);
+    const native = mask.data.filter((_, i) => i % 4 === 0);
+    const data = native instanceof Uint8ClampedArray ? new Uint8Array(native.buffer) : native;
+    runEdit(op.edit, { width: mask.width, height: mask.height, data });
+    if (data instanceof Float32Array && data.some(v => !(v >= 0 && v <= 1)))
+      throw Error('Invalid native filter mask samples');
+    cache.extra.data = encode(data, false, mask.width);
+    cache.extra.compressionMode = data instanceof Float32Array ? 3 : 2;
+    return;
+  }
   const mask = op.channel === 'mask';
   const rect = mask ? layer.realMask ?? layer.mask : layer;
   if (!raw || !rect || (mask ? (layer.realMask ?? layer.mask)?.fromVectorData :
@@ -150,7 +166,7 @@ function composite(doc: Psd): PixelData & { black?: PixelData['data'] } {
     return { width, height, data: bits === 8 ? composeLayersRgba(layers, width, height) :
       composeHighDepth(layers, width, height, bits!) };
   }
-  if (colorMode === 3) return render(children);
+  if (colorMode === 3) return render(children.map(l => maskedPreview(doc, l)));
   function project(layer: Layer, black: boolean): Layer {
     const raw = layer.rawData;
     if (layer.children) return { ...layer, children: layer.children.map(l => project(l, black)) };
@@ -239,10 +255,9 @@ function updateCache(doc: Psd, layer: Layer, image: PixelData) {
   if (!raw || placed.external || !identity)
     throw Error('Embedded image requires instances without external references or warps');
   const original = transformCache(layer, image);
-  const cache = doc.filterEffectsMasks?.filter(m => m.id === placed.placed);
-  if (placed.filter && cache?.length) {
-    const m = cache[0];
-    if (cache.length !== 1 || m.depth !== raw.bitsPerChannel || m.left !== layer.left || m.top !== layer.top ||
+  const m = filterRecord(doc, layer);
+  if (m) {
+    if (m.depth !== raw.bitsPerChannel || m.left !== layer.left || m.top !== layer.top ||
         m.right !== layer.right || m.bottom !== layer.bottom || m.channels.length < 5 ||
         m.channels.slice(3, -1).some(Boolean)) throw Error('Unsupported filter cache geometry or mask');
     for (let c = 0; c < 4; c++) {
@@ -253,7 +268,7 @@ function updateCache(doc: Psd, layer: Layer, image: PixelData) {
         data: encode(values, false, original.width) };
     }
   }
-  const { width, height, data } = filterCache(layer, original, cache?.[0]);
+  const { width, height, data } = filterCache(layer, original);
   for (let c = 0; c < 4; c++) {
     const channel = raw.channels.find(ch => ch.id === (c === 3 ? -1 : c));
     const plane = data instanceof Float32Array ? new Float32Array(width * height) :

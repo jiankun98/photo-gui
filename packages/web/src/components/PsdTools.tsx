@@ -9,7 +9,7 @@ const labels = { text: '新建文字', icc: 'ICC 校色', channel: '通道编辑
 const status = { matched: '版本与字体轴匹配', ambiguous: '同名字体冲突，请核对版本及字重',
   missing: '未找到字体', 'axis-mismatch': '字体轴不匹配，请核对静态版与可变版',
   'unknown-version': '版本未知', 'version-mismatch': '版本不匹配' };
-const names = { red: '红', green: '绿', blue: '蓝', alpha: '透明度', mask: '蒙版',
+const names = { red: '红', green: '绿', blue: '蓝', alpha: '透明度', mask: '蒙版', filterMask: '智能滤镜蒙版',
   cyan: '青', magenta: '品红', yellow: '黄', black: '黑', spot: '专色' };
 type Mode = keyof typeof labels;
 const bytes = async (file: File) => new Uint8Array(await file.arrayBuffer());

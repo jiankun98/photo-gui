@@ -57,7 +57,7 @@ export function createShapedFont(bytes: Uint8Array, parsed: ReturnType<typeof re
     base.innerAscent = base.ascent;
     base.innerDescent = 1 - base.ascent;
   }
-  return { font, name: instanceName(face, design), units: face.upem, metrics: { ...base, weight: design[axes.findIndex(a => a.tag === 'wght')],
+  return { font, cjk: parsed.script === 3, name: instanceName(face, design), units: face.upem, metrics: { ...base, weight: design[axes.findIndex(a => a.tag === 'wght')],
     design: axes.length ? design : undefined } };
 }
 export type ShapedFont = ReturnType<typeof createShapedFont>;
@@ -75,11 +75,23 @@ function shape(value: string, start: number, run: Run, level: number, vertical: 
   // Latin or ideographic advances in the same script run.
   const features = vertical ? [] : Array.from(value.matchAll(/[，。！？、：；（）【】《》]/gu),
     m => new hb.Feature('palt', 1, m.index, m.index + 1));
+  // Native horizontal CJK layouts use the nominal ASCII figures, even
+  // after a Latin span. Leave other localized glyphs and punctuation alone.
+  if (!vertical && run.shaped.cjk) {
+    for (const m of value.matchAll(/[0-9]+/g))
+      features.push(new hb.Feature('locl', 0, m.index, m.index + m[0].length));
+  }
   hb.shape(run.shaped.font, buf, features);
   const scale = run.size / run.shaped.units;
   return buf.getGlyphInfosAndPositions().map(g => {
     if (!g.codepoint) throw Error('Missing glyph at UTF-16 offset ' + (start + g.cluster));
-    return { id: g.codepoint, advance: (vertical ? -g.yAdvance! : g.xAdvance!) * scale + run.spacing,
+    const advance = vertical ? -g.yAdvance! : g.xAdvance!;
+    // Photoshop rounds the CJK ascender outward to whole font units.
+    // Carry that fraction through the vertical pen instead of accumulating
+    // an offset between the native reflow and the cached outlines.
+    const extra = vertical && run.shaped.cjk && advance === run.shaped.units
+      ? Math.ceil(run.face.ascent * run.shaped.units) - Math.round(run.face.ascent * run.shaped.units) : 0;
+    return { id: g.codepoint, advance: (advance + extra) * scale + run.spacing,
       dx: g.xOffset! * scale, dy: -g.yOffset! * scale, cluster: start + g.cluster };
   });
 }
@@ -148,11 +160,11 @@ function wrap(value: string, base: number, styles: Run[], measure: number): numb
 }
 
 // Photoshop positions rotated outlines near integer pixel origins. Ease the
-// transition across the middle fifth of each pixel to avoid whole-pixel
+// transition across the middle sixteenth of each pixel to avoid whole-pixel
 // jumps when the sampled path crosses a rounding boundary.
 function curveOrigin(v: number) {
   const base = Math.floor(v);
-  return base + Math.max(0, Math.min(1, 5 * (v - base - 0.4)));
+  return base + Math.max(0, Math.min(1, 0.5 + 16 * (v - base - 0.5)));
 }
 
 export function composeShaped(text: LayerTextData, fragments: Fragment[], index: number, layout: UddTextLayout) {
@@ -160,7 +172,7 @@ export function composeShaped(text: LayerTextData, fragments: Fragment[], index:
 
   const ratio = (fragments[0].style.leading ?? fragments[0].style.fontSize! * 1.2) / fragments[0].style.fontSize!;
   const curve = layout.type === 'curve', box = layout.type === 'paragraph';
-  text.antiAlias = vertical && fragments.some(f => f.style.font?.script === 3) ? 'sharp' : 'crisp';
+  text.antiAlias = 'crisp';
   text.paragraphStyle = { ...text.paragraphStyle, everyLineComposer: false, autoLeading: ratio, leadingType: 1 };
 
   const runs = fragments.map(f => {
@@ -176,7 +188,8 @@ export function composeShaped(text: LayerTextData, fragments: Fragment[], index:
   if (styles.length !== content.length || content.length > 32768) throw Error('Invalid text run length');
   const align = ['left', 'right', 'center'].indexOf(text.paragraphStyle?.justification ?? 'left');
   if (align < 0) throw Error('Unsupported shaped alignment');
-  const preview = outlinePreview(runs.every(r => r.size < 24) ? 12 : 4);
+  // Large and warped outlines have a continuous alpha cache.
+  const preview = outlinePreview(layout.type !== 'arc' && runs.every(r => r.size < 100));
   const lines: Dictionary[] = [], glyphLines: number[][] = [], counts: Dictionary[] = [], paragraphs: Dictionary[] = [];
   let offset = 0, y = 0, previousAscent = 0, left = 0, right = width, top = 0, bottom = height;
   for (const paragraph of text.text.split('\n')) {
@@ -205,7 +218,9 @@ export function composeShaped(text: LayerTextData, fragments: Fragment[], index:
       }
       const tail = styles[offset + end];
       if (terminal && !joinMarker) {
-        const blank = shape(' ', offset + end, tail, 0, vertical);
+        // Photoshop keeps the vertical paragraph terminator in a separate
+        // rotated group with the horizontal space advance.
+        const blank = shape(' ', offset + end, tail, 0, false);
         const last = chunks[chunks.length - 1];
         if (last?.level === 0 && last.run === tail && !vertical) last.glyphs.push(...blank);
         else chunks.push({ run: tail, level: 0, glyphs: blank });
@@ -249,11 +264,22 @@ export function composeShaped(text: LayerTextData, fragments: Fragment[], index:
           }
           advance.push(local);
           if (g.cluster !== offset + end) {
-            const drawX = curve ? curveOrigin(tx + baseX) : tx + baseX;
-            const drawY = curve ? curveOrigin(ty + baseY) : Math.round(ty + baseY);
+            // Subpixel positioning is finer for smaller glyphs. Quantize
+            // only the raster origin, never advances or cluster offsets.
+            const grid = run.size < 24 ? 4 : run.size < 32 ? 2 : 1;
+            const raster = curve ? along(distance + middle, true) : loc;
+            const drawX = curve ? curveOrigin(tx + raster.x - middle * raster.cos) :
+              run.spacing ? tx + baseX : Math.round((tx + baseX) * grid) / grid;
+            const drawY = curve ? curveOrigin(ty + raster.y - middle * raster.sin) : Math.round(ty + baseY);
             preview.glyph(run.shaped.font, g.id, run.color, (u, v) => {
               const a = u * scale + g.dx, b = -v * scale + g.dy;
-              if (vertical) return [tx + a, ty + distance + b - (run.face.ascent - 0.76) * run.size];
+              if (vertical) {
+                const unit = run.shaped.units;
+                const rise = Math.ceil(run.face.ascent * unit) / unit;
+                if (run.shaped.cjk && Math.abs(g.dy - run.size) < 1e-6)
+                  return [Math.round(tx + g.dx) + u * scale, Math.round(ty + distance + rise * run.size) - v * scale];
+                return [tx + a, ty + distance + b - (run.face.ascent - 0.76) * run.size];
+              }
               if (bend && lineWidth) {
                 const angle = ((pen + a) / lineWidth - 0.5) * bend;
                 // The undeformed line is the inner chord. The glyphs extend
@@ -263,8 +289,7 @@ export function composeShaped(text: LayerTextData, fragments: Fragment[], index:
                 return [tx + x + lineWidth / 2 + (radius - b + center) * Math.sin(angle),
                   ty + center + radius * Math.cos(bend / 2) - (radius - b + center) * Math.cos(angle)];
               }
-              // Snap the preview baseline only. Keep subpixel coordinates in Txt2.
-              return [drawX + a * loc.cos - b * loc.sin, drawY + b * loc.cos + a * loc.sin];
+              return [drawX + a * raster.cos - b * raster.sin, drawY + b * raster.cos + a * raster.sin];
             });
           }
           pen += g.advance;
@@ -277,31 +302,36 @@ export function composeShaped(text: LayerTextData, fragments: Fragment[], index:
           matrices.push(loc.cos, loc.sin, -loc.sin, loc.cos, 0, 0);
         } else if (vertical) { xs.push(-ascent); ys.push(local); }
         else { xs.push(local); ys.push(-ascent); }
+        const markerX = (1 - run.face.ascent) * run.size;
         const edge = last ? lineWidth : pen;
         const bounds = vertical ? coordinates(ascent, origin, descent, edge)
           : coordinates(x + origin, y + ascent, x + edge, y + descent);
         return {
           99: '/G', 0: origin ? { 0: coordinates(origin, 0) } : undefined,
           1: coordinates(0, ascent, edge - origin, descent), 8: bounds, 9: last ? bounds : undefined,
-          10: { 0: [{ 0: glyphs[0].cluster - offset - start, 3: vertical ? (last ? 2 : 1) : undefined,
+          10: { 0: [{ 0: glyphs[0].cluster - offset - start || (vertical ? undefined : 0), 3: vertical ? (last ? 2 : 1) : undefined,
             8: false, 9: level, 10: 0 }], 1: [glyphs.length] },
           11: last || undefined, 12: real(ascent), 13: real(descent), 14: true, 20: 0,
-          21: { 0: glyphs.map(g => g.id), 1: coordinates(...xs), 2: coordinates(...ys),
+          21: { 0: glyphs.map(g => g.id), 1: vertical ? coordinates(last ? markerX : -ascent) : coordinates(...xs), 2: coordinates(...ys),
             3: curve ? coordinates(...matrices) : undefined, 4: !vertical ? coordinates(...advance) : undefined,
             5: curve ? undefined : vertical ? 3 : 1 },
-          22: last && !vertical && !curve ? {
+          22: last && vertical ? { 0: [4], 1: coordinates(markerX), 2: coordinates(local / 2, local) } :
+            last && !curve ? {
             0: [offset + end === content.length - 1 ? 4 : 115],
             1: coordinates(edge - origin, local), 2: coordinates(-ascent)
           } : undefined,
-          23: last || undefined, 24: 0, 25: real(innerTop), 26: real(innerBottom)
+          23: vertical || last || undefined, 24: 0, 25: real(innerTop), 26: real(innerBottom)
         };
       });
       const units = end - start + Number(terminal);
       let cursor = 0;
       const advances = glyphs.map(g => cursor += g.advance);
-      const positions = units === ids.length && !vertical && !curve && chunks.every(c => c.level === 0)
-        ? { 0: units, 1: units, 2: units, 3: [units, 0], 5: units, 7: coordinates(...advances),
-            13: false, 14: [units * 16 + 1], 15: { 0: [0], 1: [units] }, 17: units } : undefined;
+      const lengths = vertical ? chunks.map(c => c.glyphs.length) : [units];
+      let position = 0;
+      const starts = lengths.map(n => { const at = position; position += n; return at; });
+      const positions = units === ids.length && !curve && chunks.every(c => c.level === 0)
+        ? { 0: units, 1: units, 2: units, 3: lengths.flatMap((n, i) => [n, starts[i]]), 5: units,
+            7: coordinates(...advances), 13: false, 14: [units * 16 + 1], 15: { 0: starts, 1: lengths }, 17: units } : undefined;
       const span: Dictionary = { 99: '/S', 0: x ? { 0: coordinates(x, 0) } : undefined,
         15: { 0: units, 2: positions ? units : 0, 5: !!positions, 6: 0, 7: positions }, 20: offset + start, 6: groups };
       lines.push({ 99: '/L', 0: y ? { 0: coordinates(0, y) } : undefined,
@@ -314,12 +344,17 @@ export function composeShaped(text: LayerTextData, fragments: Fragment[], index:
   }
   const rect = box || curve ? coordinates(0, 0, width, height) : undefined;
   const frame: Dictionary = {
-    99: '/F', 0: vertical ? { 1: real(90) } : undefined, 1: rect, 5: 2, 10: index,
+    // The vertical frame rotation is an integer enum in Txt2. A real 90.0
+    // triggers a compatibility warning with Photoshop’s crisp rasterizer.
+    99: '/F', 0: vertical ? { 1: 90 } : undefined, 1: rect, 5: 2, 10: index,
     6: [{ 99: '/R', 1: rect, 6: [{ 99: '/R', 1: rect, 5: 2, 6: lines }] }]
   };
   const editor: Dictionary = {
     0: { 0: content, 5: { 0: paragraphs },
-      6: { 0: runs.map(r => ({ 0: { 0: { 0: '', 5: 0, 6: { ...r.character, 11: 1, 18: true } } }, 1: r.length })) },
+      6: { 0: runs.map(r => ({ 0: { 0: { 0: '', 5: 0, // Pair nominal CJK digits with Photoshop's corresponding language
+        // setting. Using the default Latin run here triggers font substitution.
+        6: { ...r.character, 11: 1, 18: true, 38: r.shaped.cjk && !vertical ? 64 : undefined } } },
+        1: r.length })) },
       10: { 0: 1, 2: true } },
     1: { 0: [{ 0: index }], 1: { 0: counts }, 2: [{ 99: '/PC', 5: 0, 6: [frame] }], 4: engineVersion, 5: 0 }
   };

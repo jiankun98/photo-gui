@@ -6,7 +6,8 @@ type Edge = [number, number, number, number];
 
 // Flatten Bézier outlines in document pixels. A non-zero winding scanline
 // rasterizer keeps the preview independent of installed fonts and DOM APIs.
-export function outlinePreview(scale = 4) {
+export function outlinePreview(crisp = false) {
+  const scale = 4;
   const shapes: { edges: Edge[]; color: Color }[] = [];
   let xMin = Infinity, yMin = Infinity, xMax = -Infinity, yMax = -Infinity, count = 0;
   function glyph(font: Font, id: number, color: Color, map: (x: number, y: number) => Point) {
@@ -66,7 +67,10 @@ export function outlinePreview(scale = 4) {
       function flush() {
         for (let x = lo; x <= hi; x++) {
           const p = (line * width + x) * 4;
-          const alpha = Math.min(1, coverage[x]);
+          // Photoshop's crisp text cache uses a 4x4 grid, usually encoded
+          // with 4-bit coverage. The half-covered bin rounds down to 119.
+          const fraction = Math.min(1, coverage[x]);
+          const alpha = crisp ? Math.ceil(fraction * 15 - 0.5) / 15 : fraction;
           coverage[x] = 0;
           if (!alpha) continue;
           const behind = (1 - alpha) * data[p + 3] / 255;
@@ -85,7 +89,8 @@ export function outlinePreview(scale = 4) {
         const xs = rows.get(row)!;
         xs.sort((a, b) => a[0] - b[0]);
         let winding = 0, from = 0;
-        for (const [to, sign] of xs) {
+        for (const [edge, sign] of xs) {
+          const to = crisp ? Math.round(edge * scale) / scale : edge;
           if (winding) {
             for (let x = Math.max(0, Math.floor(from)); x < Math.min(width, to); x++) {
               lo = Math.min(lo, x);

@@ -18,18 +18,21 @@ const copy = file => {
   return 'controls/' + file;
 };
 
-for (const name of ['Atlas', 'Path', 'Bilingual']) {
+for (const name of ['Atlas', 'Path', 'Bilingual', 'Harbour']) {
   const file = '/' + name + '.psd', ref = master + '-live' + file, current = type + '-live' + file;
   const original = live(ref + '.json'), native = live(current + '.json');
   const content = state => state.texts.map(({ name, text, font }) => ({ name, text, font }));
-  assert.equal(native.open.textCount, name === 'Atlas' ? 11 : 1);
+  assert.equal(native.open.textCount, name === 'Atlas' ? 11 : name === 'Harbour' ? 8 : 1);
   for (const key of ['open', 'edited', 'reopen']) assert.deepEqual(content(native[key]), content(original[key]));
   for (const t of native.open.texts) {
-    assert.equal(native.edited.texts.find(l => l.name === t.name).text, t.text + (t.name === 'Vertical' ? '字' : ' 7'));
+    assert.equal(native.edited.texts.find(l => l.name === t.name).text, t.text + (['Vertical', 'Side'].includes(t.name) ? '字' : ' 7'));
   }
   // Editor indices depend on creation order. Compare shape, styles, transform,
   // design axes and each glyph line of every layer in paint order.
-  const logical = path => layout(path).map(({ index, ...layer }) => layer);
+  // The native layout command may write integer coordinates a few ulps
+  // above or below the target (e.g. 132.00000000000003).
+  const logical = path => layout(path).map(({ index, transform, ...layer }) =>
+    ({ ...layer, transform: transform.map(v => Number(v.toFixed(10))) }));
   assert.deepEqual(logical(type + file), logical(master + file));
   assert.deepEqual(logical(current + '.edited.psd'), logical(ref + '.edited.psd'));
   if (name === 'Atlas') {
@@ -44,8 +47,11 @@ for (const name of ['Atlas', 'Path', 'Bilingual']) {
   }
   for (const stage of ['before', 'edited', 'reopen']) {
     const result = compare(ref + '.' + stage + '.png', current + '.' + stage + '.png');
-    if (stage === 'before') assert.ok(result.mae < (name === 'Path' ? 0.16 : 0.6));
-    else assert.equal(result.changed, 0, name + ' ' + stage);
+    if (stage === 'before') {
+      // Keep first-open cache quality separate from Photoshop's native reflow.
+      const [mae, max] = { Atlas: [0.48, 204], Path: [0.11, 165], Bilingual: [0.25, 140], Harbour: [0.40, 240] }[name];
+      assert.ok(result.mae < mae && result.max <= max, JSON.stringify(result));
+    } else assert.equal(result.changed, 0, name + ' ' + stage);
     report.type.push(result);
   }
   assert.equal(compare(current + '.edited.png', current + '.reopen.png').changed, 0);

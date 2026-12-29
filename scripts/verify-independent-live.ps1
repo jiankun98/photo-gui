@@ -21,6 +21,7 @@ Invoke-NodeCheck "$PSScriptRoot/check-independent-browser.mjs" "$root/type" $Pro
 
 & "$PSScriptRoot/verify-psd-p3-live.ps1" -Create -OutDir "$root/master"
 Invoke-NodeCheck "$PSScriptRoot/../packages/agent/dist/cli/main.js" photoshop --layout "$PSScriptRoot/fixtures/bilingual.layout.json" --output "$root/master/Bilingual.psd"
+Invoke-NodeCheck "$PSScriptRoot/../packages/agent/dist/cli/main.js" photoshop --layout "$PSScriptRoot/fixtures/harbour.layout.json" --output "$root/master/Harbour.psd"
 foreach ($dir in 'master', 'type') {
     $files = (Get-ChildItem -LiteralPath "$root/$dir" -Filter '*.psd').FullName
     & "$PSScriptRoot/verify-psd-p3-live.ps1" -Paths $files -OutDir "$root/$dir-live"
